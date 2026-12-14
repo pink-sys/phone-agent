@@ -13,13 +13,10 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
-import android.net.Uri
 import android.text.InputType
-import android.text.Spannable
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.TextPaint
-import android.text.method.LinkMovementMethod
 import android.text.style.BackgroundColorSpan
 import android.text.style.ClickableSpan
 import android.text.style.ForegroundColorSpan
@@ -28,7 +25,6 @@ import android.text.style.RelativeSizeSpan
 import android.text.style.StyleSpan
 import android.text.style.TypefaceSpan
 import android.view.Gravity
-import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -44,8 +40,8 @@ import android.widget.TextView
  * 版式照 dsh-Go 真机截图逐处对的：
  *
  * ```
- *  新会话： (☰) (新对话 ·●本机)        (✦ Hy4 flash · 免费 ⌄)
- *  会话中： (☰) (学习通 ·●本机)        (✦ Hy4 flash · 免费 ⌄) (✎)
+ *  新会话： (☰) (新对话 ·●本机)        (✦ Hy4 flash · x0.00 ⌄)
+ *  会话中： (☰) (学习通 ·●本机)        (✦ Hy4 flash · x0.00 ⌄) (✎)
  *
  *   ✓ 已完成 · 6 次工具调用                 ›      ← 过程收成一行素排
  *   答案正文直接排在页面上，不套卡片
@@ -88,8 +84,12 @@ class ChatUi(
     private val onCamera: () -> Unit = {},
     /** 附件底栏里的「相册」 */
     private val onGallery: () -> Unit = {},
-    /** 附件底栏里的「文件」：系统文件选择器（md/docx/pptx/pdf…） */
+    /** 附件底栏里的「文件」：系统文件选择器（md/docx/pptx/pdf/zip…） */
     private val onFile: () -> Unit = {},
+    /** 附件底栏里的「浏览器」：打开前台浏览器页（agent 能在里面点填，用户能接管） */
+    private val onBrowser: () -> Unit = {},
+    /** 浏览器状态卡上的动作：open（回到浏览器页）/ pause_toggle（暂停或继续）/ end */
+    private val onBrowserAction: (String) -> Unit = {},
     /** 点麦克风：开始或取消语音输入（要不要权限、当前是不是在听，由 MainActivity 判） */
     private val onVoice: () -> Unit = {},
     /** 轮末「朗读」：把这一轮的回答念出来 */
@@ -104,6 +104,12 @@ class ChatUi(
 
     private lateinit var feed: LinearLayout
     private lateinit var scroll: ScrollView
+
+    /** 右下角「回到底部」浮钮。用户翻上去看旧内容时才出现。 */
+    private lateinit var jumpBtn: TextView
+
+    /** 浮钮当前是不是露着（避免每次都设 visibility，省得触发无谓的重绘）。 */
+    private var jumpShowing = false
     private lateinit var input: EditText
     private lateinit var sendButton: TextView
     private lateinit var offlineBar: LinearLayout
@@ -112,14 +118,24 @@ class ChatUi(
     private lateinit var modelChip: TextView
     private lateinit var stateText: TextView
     private lateinit var stateDot: View
-    private lateinit var footer: TextView
     private lateinit var sessionName: TextView
+
+    /** 输入区容器：弹出菜单卡要按它的实际位置贴在「＋」上方，所以提为字段。 */
+    private lateinit var composer: LinearLayout
 
     /** 会话中的 ✎ 新会话钮：空状态收起，发第一句话后出现（照 dsh-Go 的顶栏）。 */
     private lateinit var newChatChip: TextView
 
-    /** 附件底栏（＋ 展开）：拍照 / 相册 / 文件。 */
-    private lateinit var attachPanel: LinearLayout
+    /**
+     * 附件弹出菜单（＋ 展开）：拍照 / 相册 / 文件，照 muse 的样式——
+     * 遮罩 + 输入条上方一张圆角菜单卡（图标 + 文字竖排），点外部或再点 ＋ 收起。
+     * 原来是输入条下面一行 chips：占版面把提示行挤掉，也没这么好认。
+     */
+    private var attachMenu: android.app.Dialog? = null
+
+    /** 键盘开着点 ＋ 时先收键盘、等一拍再弹卡：这期间的待弹标记，可被再点一次取消。 */
+    private var attachPending = false
+    private var pendingSheetRun: Runnable? = null
     private lateinit var plusButton: PlusIconView
 
     /** 输入条里的麦克风：点一下开始听，再点一下结束。 */
@@ -129,16 +145,24 @@ class ChatUi(
     private var speakChip: TextView? = null
     private var speaking = false
 
-    /** 待发附件：缩略图（图片，可多张）或类型徽标（文件）+ 文件名 + ✕，发送或取消后收起。 */
+    /** 待发附件（图片）：缩略图 + 张数 + 文件名 + ✕，没选时整行收起。 */
     private lateinit var pendingRow: LinearLayout
     private lateinit var pendingThumb: android.widget.ImageView
     private lateinit var pendingThumbBox: android.widget.FrameLayout
     private lateinit var pendingCount: TextView
-    private lateinit var pendingBadge: TextView
     private lateinit var pendingName: TextView
     private val pendingImages = ArrayList<AttachPicker.Picked>()
-    private var pendingFileText: String? = null
-    private var pendingFileName: String? = null
+
+    /**
+     * 待发文件：一份一张卡（类型徽标 + 文件名 + ✕），排成一竖列。
+     *
+     * 正文只留在内存里，发送时随 payload 进模型历史、不进气泡——一份几万字的文件贴在
+     * 对话里没法看，而且进了用户消息就会每轮重发、提前把上下文顶到压缩线。
+     * 分享入口一次能带多个文件，所以这里是列表；附件选择器是单选语义，走
+     * [setPendingFile] 时仍然只有一张卡。
+     */
+    private val pendingFiles = ArrayList<PendingFile>()
+    private lateinit var pendingFileList: LinearLayout
 
     /** 当前正在流式输出的助手回答卡片（容器）；换新一轮就置空。 */
     private var openBubble: LinearLayout? = null
@@ -169,6 +193,19 @@ class ChatUi(
 
     /** 产物卡片：路径 → 卡片。同一文件再写就原地更新，不刷一屏重复卡。 */
     private val artifactCards = LinkedHashMap<String, LinearLayout>()
+
+    /**
+     * 浏览器状态卡。一次只跑一个浏览器任务，所以只留一张：新任务把旧卡顶成灰态，
+     * 页面上的位置不动（不重新插一张，免得十分钟下来刷出一墙卡）。
+     */
+    private var bcard: BrowserCardView? = null
+
+    /**
+     * 服务器浏览器的卡。**单独一格**，不和上面那张抢位置：手机浏览器和服务器任务
+     * 可以是两件同时发生的事（用户在直播里看着，agent 正在手机上填表），
+     * 共用一个槽的话谁后刷新谁把对方顶成灰卡。
+     */
+    private var relayBcard: BrowserCardView? = null
 
     init {
         root = build()
@@ -254,10 +291,28 @@ class ChatUi(
             isFillViewport = false
             addView(feed, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         }
-        col.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        // 「回到底部」浮钮：用户翻上去看历史时，新内容不再把他拽回底部（判定见 scrollDown），
+        // 想回来点它。得盖在列表上，所以外面套一层 FrameLayout。
+        jumpBtn = Ui.text(act, "回到底部", 11.5f, Color.WHITE, true).apply {
+            gravity = Gravity.CENTER
+            setPadding(dp(14), dp(7), dp(14), dp(7))
+            background = Ui.solid(act, Ui.BRAND, 15)
+            visibility = View.GONE
+            setOnClickListener { jumpToBottom() }
+        }
+        val feedWrap = android.widget.FrameLayout(act)
+        feedWrap.addView(scroll, android.widget.FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        feedWrap.addView(jumpBtn, android.widget.FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM or Gravity.END
+        ).apply { rightMargin = dp(14); bottomMargin = dp(12) })
+        // 用户自己滑到哪儿都算数：翻上去就露按钮，滑回底部就收起来。只读几何，不碰内容。
+        scroll.setOnScrollChangeListener { _, _, _, _, _ -> syncJump() }
+        col.addView(feedWrap, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
         // ---------------------------------------------------------- 输入区
-        val composer = Ui.column(act)
+        composer = Ui.column(act)
         composer.setPadding(dp(12), dp(6), dp(12), dp(16))
 
         runningBar = Ui.row(act)
@@ -298,12 +353,6 @@ class ChatUi(
         pendingThumbBox.addView(pendingCount, android.widget.FrameLayout.LayoutParams(
             dp(26), dp(15), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = dp(2) })
         pendingRow.addView(pendingThumbBox, LinearLayout.LayoutParams(dp(42), dp(42)))
-        // 文件附件不产缩略图，用一枚类型徽标占同一格（MD/PDF/DOCX…）
-        pendingBadge = Ui.text(act, "", 9.5f, Ui.BRAND, true).apply {
-            gravity = Gravity.CENTER
-            background = Ui.solid(act, Ui.BRAND_BG, 10)
-        }
-        pendingRow.addView(pendingBadge, LinearLayout.LayoutParams(dp(42), dp(42)))
         pendingName = Ui.text(act, "", 12.5f, Ui.INK2).apply {
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
@@ -322,6 +371,12 @@ class ChatUi(
             }, android.widget.FrameLayout.LayoutParams(dp(30), dp(30), Gravity.CENTER))
         }, LinearLayout.LayoutParams(dp(44), dp(44)))
         composer.addView(pendingRow, Ui.margin(act, bottom = 8))
+
+        // 待发文件另起一竖列：图片那一行只放缩略图，文件一份一张卡，两行互不挤占。
+        // 空的时候整列收起，不占版面。
+        pendingFileList = Ui.column(act)
+        pendingFileList.visibility = View.GONE
+        composer.addView(pendingFileList, Ui.margin(act, bottom = 8))
 
         // 整根胶囊：＋ ｜ 输入 ｜ 发送。28dp 半径 ≈ 高度的一半，两端全圆。
         val inputRow = Ui.row(act)
@@ -373,39 +428,8 @@ class ChatUi(
         inputRow.addView(sendButton, LinearLayout.LayoutParams(dp(44), dp(44)))
 
         composer.addView(inputRow, Ui.margin(act))
-
-        // 附件底栏：点 ＋ 才出现，整行铺在输入条下面（像微信的 ＋ 面板）。
-        // 出现时输入区变高，消息区（weight=1）自然往上收——这就是「对话框上移」。
-        attachPanel = Ui.row(act)
-        attachPanel.visibility = View.GONE
-        attachPanel.setPadding(0, dp(8), 0, 0)
-        fun attachChip(label: String, onClick: () -> Unit): View =
-            Ui.text(act, label, 12.5f, Ui.INK2, true).apply {
-                gravity = Gravity.CENTER
-                background = Ui.solid(act, Ui.GLASS, 14, Ui.GLASS_LINE, 1)
-                setPadding(dp(6), dp(10), dp(6), dp(10))
-                setOnClickListener {
-                    hideAttach()
-                    onClick()
-                }
-            }
-        attachPanel.addView(attachChip("拍照", onCamera),
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(8) })
-        attachPanel.addView(attachChip("相册", onGallery),
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(8) })
-        attachPanel.addView(attachChip("文件", onFile),
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        composer.addView(attachPanel)
-
-        // 平时是操作提示，跑完一轮换成「这一轮到底是谁答的」——
-        // 取的是服务端回传的 model，不是我们请求时填的那个。
-        footer = Ui.text(act, HINT, 10.5f, Ui.INK3).apply {
-            gravity = Gravity.CENTER
-            setPadding(0, dp(8), 0, 0)
-            maxLines = 1
-            ellipsize = android.text.TextUtils.TruncateAt.END
-        }
-        composer.addView(footer)
+        // 输入框下面不再放提示行：单人使用，操作习惯自己清楚，
+        // 这行小字只会把弹出菜单的位置算复杂、把输入区顶高一截。
         col.addView(composer, Ui.margin(act))
 
         // 建完视图立刻按当前选中值填一次，避免闪一下空胶囊。
@@ -424,33 +448,130 @@ class ChatUi(
             layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
         }
 
-    /** ＋ / ✕：展开或收起附件底栏。 */
+    /** ＋ / ✕：弹出或收起附件菜单。 */
     private fun toggleAttach() {
-        if (attachPanel.visibility == View.VISIBLE) hideAttach() else showAttach()
+        if (attachMenu != null || attachPending) hideAttach() else showAttach()
     }
 
+    /**
+     * muse 式弹出：遮罩 + 输入条左上方一张圆角菜单卡。
+     * 卡片用 Dialog 全屏浮层定位（bottom + start），不塞进 composer 版面。
+     * 键盘开着时点 ＋：先把键盘收掉再弹（照 muse，菜单和键盘互斥）——
+     * 不收的话卡片会被键盘盖住，输入框还闪着光标，观感是「按了没反应」。
+     */
     private fun showAttach() {
-        attachPanel.visibility = View.VISIBLE
+        if (attachMenu != null || attachPending) return
         plusButton.open = true
-        // 底栏出现时把提示行让出来，不然两行小字挤在一起
-        footer.visibility = View.GONE
+        val imm = act.getSystemService(android.content.Context.INPUT_METHOD_SERVICE)
+            as? android.view.inputmethod.InputMethodManager
+        if (imm != null && imm.isActive(input)) {
+            attachPending = true
+            imm.hideSoftInputFromWindow(input.windowToken, 0)
+            // 键盘收起的布局动画要一拍才稳，等稳了再量「＋」的位置
+            pendingSheetRun = Runnable {
+                attachPending = false
+                showAttachSheet()
+            }
+            root.postDelayed(pendingSheetRun, 260)
+        } else {
+            showAttachSheet()
+        }
     }
 
-    private fun hideAttach() {
-        attachPanel.visibility = View.GONE
+    private fun showAttachSheet() {
+        if (attachMenu != null) return
+        plusButton.open = true
+        val sheet = android.app.Dialog(act, android.R.style.Theme_Translucent_NoTitleBar)
+        val scrim = android.widget.FrameLayout(act)
+        scrim.setBackgroundColor(0x2E0B111F)
+        scrim.setOnClickListener { hideAttach() }
+        // Dialog 是模态的：菜单卡之外的触摸天然到不了底下的输入框，不用额外挡
+        val card = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL }
+        // 边界靠描边不靠投影——玻璃面加投影 = 硬灰边（真机反馈的既有口径）
+        card.background = Ui.solid(act, Ui.CARD, 24, Ui.LINE, 1)
+        card.setPadding(dp(6), dp(10), dp(6), dp(10))
+        fun item(label: String, shape: Int, desc: String, onClick: () -> Unit): View =
+            LinearLayout(act).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = Ui.solid(act, Ui.CARD, 18)
+                setPadding(dp(14), dp(11), dp(20), dp(11))
+                contentDescription = desc
+                minimumWidth = dp(150)
+                addView(AttachMenuIconView(act, shape), LinearLayout.LayoutParams(dp(24), dp(24)))
+                addView(Ui.text(act, label, 14f, Ui.INK).apply { setPadding(dp(14), 0, 0, 0) })
+                setOnClickListener { hideAttach(); onClick() }
+            }
+        fun divider() = View(act).apply { setBackgroundColor(Ui.LINE) }
+        // 分隔线必须给固定宽：竖排 LinearLayout 量宽时会把全屏宽喂给 MATCH_PARENT
+        // 的子行，整张卡就被撑满了（真机 1.7.44 实录）
+        val divLp = LinearLayout.LayoutParams(dp(140), dp(1)).apply {
+            leftMargin = dp(6)
+            rightMargin = dp(6)
+        }
+        card.addView(item("拍照", 0, "拍照", onCamera))
+        card.addView(divider(), LinearLayout.LayoutParams(divLp))
+        card.addView(item("相册", 1, "相册选图", onGallery))
+        card.addView(divider(), LinearLayout.LayoutParams(divLp))
+        card.addView(item("文件", 2, "选文件", onFile))
+        card.addView(divider(), LinearLayout.LayoutParams(divLp))
+        // 浏览器：agent 能在里面点、填、登录，用户随时接管。放这儿而不是顶栏，
+        // 是因为它和「发什么给你」同一类——都是「这次会话要用到的材料」
+        card.addView(item("浏览器", 3, "打开浏览器", onBrowser))
+        val wrap = android.widget.FrameLayout(act)
+        wrap.addView(scrim, android.widget.FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        val lp = android.widget.FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        lp.gravity = Gravity.BOTTOM or Gravity.START
+        lp.leftMargin = dp(14)
+        // 菜单底边几乎贴着「＋」顶（照 muse：气泡几乎挨着加号）。对话框窗口
+        // 底边、导航区高度各有偏差，估不准——show 之后量卡片实际屏幕位置，
+        // 按差值一次修正（margin 和位移是 1:1 的，一轮就收敛）。
+        val pLoc = IntArray(2)
+        plusButton.getLocationOnScreen(pLoc)
+        lp.bottomMargin = dp(120)  // 随便给个量级，反正马上会被校准
+        wrap.addView(card, lp)
+        sheet.setContentView(wrap)
+        sheet.setOnDismissListener {
+            if (attachMenu === sheet) {
+                attachMenu = null
+                plusButton.open = false
+            }
+        }
+        sheet.show()
+        attachMenu = sheet
+        sheet.window?.decorView?.post {
+            if (attachMenu !== sheet) return@post
+            val cLoc = IntArray(2)
+            card.getLocationOnScreen(cLoc)
+            // getLocationOnScreen 给的是顶边；要对齐的是底边，差值算全
+            lp.bottomMargin += (pLoc[1] + dp(4)) - (cLoc[1] + card.height)
+            card.layoutParams = lp
+            card.requestLayout()
+        }
+    }
+
+    /** 收起弹出菜单（activity 销毁前也要调，Dialog 窗口不收会 leak）。 */
+    fun hideAttach() {
+        pendingSheetRun?.let { root.removeCallbacks(it) }
+        pendingSheetRun = null
+        attachPending = false
+        attachMenu?.dismiss()
+        attachMenu = null
         plusButton.open = false
-        footer.visibility = View.VISIBLE
     }
 
     /** 选好图（可多张）：第一张当封面，多选时右上角标「×N」，等用户补一句话再发。 */
     fun setPendingImages(imgs: List<AttachPicker.Picked>) {
         pendingImages.clear()
         pendingImages.addAll(imgs)
-        pendingFileText = null
-        pendingFileName = null
+        // 选择器是单选语义：选图就清掉待发文件。分享入口要图和文件同时挂，
+        // 所以它先调这里、再调 setPendingFiles——顺序反了文件会被这一步清掉。
+        pendingFiles.clear()
+        renderPendingFiles()
         pendingThumb.setImageBitmap(imgs.first().thumb)
         pendingThumbBox.visibility = View.VISIBLE
-        pendingBadge.visibility = View.GONE
         pendingCount.visibility = if (imgs.size > 1) View.VISIBLE else View.GONE
         pendingCount.text = "×${imgs.size}"
         pendingName.text = if (imgs.size == 1) imgs[0].name
@@ -460,57 +581,113 @@ class ChatUi(
         scrollDown()
     }
 
-    /** 选好文件：不产缩略图，用类型徽标占位；内容已抽好挂在内存里，发送时随 payload 一起走。 */
+    /** 选好一个文件（附件选择器，单选）：清掉待发区的图，只留这一份。 */
     fun setPendingFile(name: String, extractedText: String) {
-        pendingFileText = extractedText
-        pendingFileName = name
         pendingImages.clear()
         pendingThumb.setImageDrawable(null)
         pendingThumbBox.visibility = View.GONE
-        pendingBadge.visibility = View.VISIBLE
-        pendingBadge.text = name.substringAfterLast('.', "文件").take(5).uppercase()
-        pendingName.text = name
-        pendingRow.visibility = View.VISIBLE
+        pendingCount.visibility = View.GONE
+        pendingRow.visibility = View.GONE
+        setPendingFiles(listOf(PendingFile(name, extractedText)))
+    }
+
+    /**
+     * 一次挂多份文件（分享入口用）。
+     *
+     * 这里**不清待发区的图**：分享时图和文件可以同时挂。所以调用方必须先
+     * [setPendingImages] 再调它——反了就只剩文件，图被上一步清掉。
+     */
+    fun setPendingFiles(files: List<PendingFile>) {
+        pendingFiles.clear()
+        pendingFiles.addAll(files)
+        renderPendingFiles()
         hideAttach()
         scrollDown()
+    }
+
+    /** 按 [pendingFiles] 重建那一竖列卡片。每张卡的 ✕ 只删自己，别把整列带走。 */
+    private fun renderPendingFiles() {
+        if (!::pendingFileList.isInitialized) return
+        pendingFileList.removeAllViews()
+        for (f in pendingFiles) {
+            val row = Ui.row(act)
+            row.setPadding(dp(8), dp(8), dp(8), dp(8))
+            row.background = Ui.solid(act, Ui.GLASS, 18, Ui.GLASS_LINE, 1)
+            // 类型徽标占一格：MD / PDF / DOCX / XLSX…
+            row.addView(Ui.text(act, f.name.substringAfterLast('.', "文件").take(5).uppercase(),
+                9.5f, Ui.BRAND, true).apply {
+                gravity = Gravity.CENTER
+                background = Ui.solid(act, Ui.BRAND_BG, 10)
+            }, LinearLayout.LayoutParams(dp(42), dp(42)))
+            row.addView(Ui.text(act, f.name, 12.5f, Ui.INK2).apply {
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+                setPadding(dp(10), 0, dp(8), 0)
+            }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            // ✕ 按对象删：按下标删在多份文件时容易删错（重建后下标会漂）。
+            row.addView(android.widget.FrameLayout(act).apply {
+                contentDescription = "取消这个文件"
+                setOnClickListener {
+                    pendingFiles.remove(f)
+                    renderPendingFiles()
+                }
+                addView(Ui.text(act, "✕", 13f, Ui.INK3).apply {
+                    gravity = Gravity.CENTER
+                    background = Ui.solid(act, Ui.GLASS_SOFT, 14)
+                    isClickable = false
+                }, android.widget.FrameLayout.LayoutParams(dp(30), dp(30), Gravity.CENTER))
+            }, LinearLayout.LayoutParams(dp(44), dp(44)))
+            pendingFileList.addView(row, Ui.margin(act, bottom = 6))
+        }
+        pendingFileList.visibility = if (pendingFiles.isEmpty()) View.GONE else View.VISIBLE
     }
 
     /** 发送成功或用户点 ✕：收起待发附件（图片和文件共用这一条路）。 */
     fun clearPendingImage() {
         pendingImages.clear()
-        pendingFileText = null
-        pendingFileName = null
+        pendingFiles.clear()
+        renderPendingFiles()
         pendingRow.visibility = View.GONE
         pendingThumb.setImageDrawable(null)
         pendingCount.visibility = View.GONE
     }
 
-    fun hasPendingImage(): Boolean = pendingImages.isNotEmpty() || pendingFileText != null
+    fun hasPendingImage(): Boolean = pendingImages.isNotEmpty() || pendingFiles.isNotEmpty()
 
     private fun submit() {
         val text = input.text.toString().trim()
         val images = pendingImages.map { it.dataUrl }
-        val fileText = pendingFileText
-        val fileName = pendingFileName
-        if (text.isEmpty() && images.isEmpty() && fileText == null) return
+        val files = ArrayList(pendingFiles)
+        if (text.isEmpty() && images.isEmpty() && files.isEmpty()) return
         input.setText("")
         hideAttach()
-        // 只发附件不打字也允许：给气泡一句占位说明，界面上就没别的字可显示了
-        val display = text.ifEmpty {
-            when {
-                fileText != null -> "（我发了一个文件：$fileName）"
-                images.size > 1 -> "（我发了 ${images.size} 张图片）"
-                else -> "（我发了一张图片）"
-            }
+        // 气泡显示：只发图时不再挂「（我发了一张图片）」——图本身就是内容，
+        // addUser 会实时渲染缩略图（2026-11-23 用户反馈：占位句是噪音，而且
+        // 原来提前清掉 pendingImages 导致实时路径只剩一句字、图要重进会话才出现）。
+        // 文件没有视觉形态，占位句保留。给模型的历史里仍要一句说明——纯图消息的
+        // 文本部分不能真空着，不然模型收到的 user content 只有一串图。
+        val fileNote = when {
+            files.isEmpty() -> null
+            files.size == 1 -> "（我发了一个文件：${files[0].name}）"
+            else -> "（我发了 ${files.size} 个文件：${files.joinToString("、") { it.name }}）"
+        }
+        val display = text.ifEmpty { fileNote ?: "" }
+        val modelNote = text.ifEmpty {
+            fileNote ?: if (images.size > 1) "（我发了 ${images.size} 张图片）" else "（我发了一张图片）"
         }
         // 文件正文只进模型的历史，不进气泡——几万字贴在对话里没法看。
-        // 用分隔标记包住，恢复历史时按标记裁掉正文、留一句「含文件 xxx」。
-        val payload = if (fileText != null && fileName != null) {
-            "$display\n\n---\n【用户附上文件：$fileName】\n$fileText"
-        } else display
-        val hasFile = fileText != null
-        if (images.isNotEmpty() || hasFile) clearPendingImage()
-        onSend(display, images.ifEmpty { null }, payload.takeIf { hasFile })
+        // **每份都自带【用户附上文件：名】标记**：恢复会话时按这个标记逐份裁掉正文。
+        // 少一份标记，那份正文就会原样堆进气泡里。
+        // 纯图时 payload 是给模型的那句说明（send 用它当 toModel，气泡不受影响）。
+        val fileBlock = files.joinToString("") {
+            "\n---\n【用户附上文件：${it.name}】\n${it.text}"
+        }
+        val payload = when {
+            files.isNotEmpty() -> "$modelNote$fileBlock"
+            modelNote != text -> modelNote
+            else -> null
+        }
+        onSend(display, images.ifEmpty { null }, payload)
     }
 
     // ------------------------------------------------------------ 语音
@@ -668,11 +845,15 @@ class ChatUi(
         turnPieces.clear()
         toolStack.clear()
         artifactCards.clear()
+        // 状态卡也断引用：残留的 bcard 指向已经不在 feed 上的 view，
+        // 下一次更新会往一个看不见的卡片里写字
+        resetBrowserCard()
         // 思考块也要跟着断引用：残留的 thinkView 指向已脱离 feed 的 view，
         // 下轮思考会往一个不在页面上的 view 里写字，看起来就是「思考不见了」。
-        thinkView = null
-        thinkText.setLength(0)
-        collapsedThink = null
+        forgetThink()
+        // 清空后列表只剩一屏不到的内容，浮钮没理由留着
+        jumpShowing = false
+        if (::jumpBtn.isInitialized) jumpBtn.visibility = View.GONE
     }
 
     fun isEmpty(): Boolean = emptyView != null || feed.childCount == 0
@@ -688,13 +869,17 @@ class ChatUi(
 
     /**
      * 一条用户气泡。[photos] 是恢复会话时从磁盘解码回来的照片（发送时仍走 pendingImages）。
+     * [photoUrls] 是发送时的 dataUrl（全尺寸原图）；点击看大图时优先解码它——
+     * thumb 只有 220 宽，直接放大是一片糊（2026-11-23 用户反馈：图要能点开看）。
      * 两个来源共用同一套渲染：单张放大图、多张一排小方块。
      */
-    fun addUser(text: String, photos: List<Bitmap> = emptyList()) {
+    fun addUser(text: String, photos: List<Bitmap> = emptyList(), photoUrls: List<String> = emptyList()) {
         dropEmpty()
         finishProcess()
         // 新的一轮：上一轮的过程件已经收过了（或轮到收），清掉再记本轮的
         turnPieces.clear()
+        // 上一轮的思考行不再接字：下一条提问的思考必须起新的一条
+        forgetThink()
         openBubble = null
         // 进入会话态：顶栏右侧出现 ✎ 新会话（dsh-Go 的放法）
         newChatChip.visibility = View.VISIBLE
@@ -702,6 +887,8 @@ class ChatUi(
         val wrap = Ui.column(act)
         // 带图的消息：气泡上方先放缩略图（图片本身在历史里，气泡只做视觉提示）。
         // 单张放大图；多选时一排小方块，挤不下的说明本来就贴在气泡文字里。
+        // 实时发送路径 photos 为空，用 pendingImages 的缩略图（此时还没被清——
+        // 清空动作在 MainActivity.send 的 addUser 之后）。
         val shown = if (photos.isNotEmpty()) photos else pendingImages.map { it.thumb }
         if (shown.isNotEmpty()) {
             if (shown.size == 1) {
@@ -710,15 +897,17 @@ class ChatUi(
                     setImageBitmap(shown[0])
                     background = Ui.solid(act, Ui.GLASS_SOFT, 14)
                     clipToOutline = true
+                    setOnClickListener { openFull(shown[0], photoUrls.getOrNull(0)) }
                 }, LinearLayout.LayoutParams(dp(160), dp(120)).apply { gravity = Gravity.END })
             } else {
                 val strip = Ui.row(act).apply { gravity = Gravity.END }
-                for (img in shown) {
+                for ((idx, img) in shown.withIndex()) {
                     strip.addView(android.widget.ImageView(act).apply {
                         scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
                         setImageBitmap(img)
                         background = Ui.solid(act, Ui.GLASS_SOFT, 10)
                         clipToOutline = true
+                        setOnClickListener { openFull(img, photoUrls.getOrNull(idx)) }
                     }, LinearLayout.LayoutParams(dp(52), dp(52)).apply { leftMargin = dp(4) })
                 }
                 wrap.addView(strip, LinearLayout.LayoutParams(
@@ -746,6 +935,28 @@ class ChatUi(
         }
         feed.addView(wrap, Ui.margin(act, top = 8, bottom = 4))
         scrollDown()
+    }
+
+    /**
+     * 点用户消息里的图 → 全屏查看。有 dataUrl（实时发送路径）就后台解码原图再开
+     * （解码几百毫秒别卡主线程）；没有（恢复会话路径，photos 已是磁盘全尺寸）直接开。
+     */
+    private fun openFull(bmp: Bitmap, dataUrl: String?) {
+        if (dataUrl.isNullOrEmpty()) {
+            ImageViewer.open(act, bmp)
+            return
+        }
+        Thread {
+            val full = runCatching {
+                val payload = dataUrl.substringAfter(',', "")
+                if (payload.isEmpty()) null
+                else {
+                    val bytes = android.util.Base64.decode(payload, android.util.Base64.NO_WRAP)
+                    android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                }
+            }.getOrNull()
+            act.runOnUiThread { ImageViewer.open(act, full ?: bmp) }
+        }.start()
     }
 
     /**
@@ -787,6 +998,18 @@ class ChatUi(
     private val thinkText = StringBuilder()
     private var thinkStartAt = 0L
 
+    /** 本轮思考累计耗时（毫秒）。一轮里思考是断续来的，时长要累加，不能各段单算。 */
+    private var thinkMs = 0L
+
+    /**
+     * 本轮唯一的那条思考行。
+     *
+     * 为什么整轮只留一条：同一轮里思考是断续来的（想 → 说一句 → 调工具 → 再想），
+     * 以前每段各起一条，一轮下来「已思考 X 字」能排三十几行，把真正的回答挤到看不见。
+     * 新一段接着往同一条里写，字数与耗时都累加——它就是「这一轮想了什么」的全文。
+     */
+    private var turnThink: android.widget.TextView? = null
+
     /**
      * 收起后的思考行挂在 view 上的完整内容。收起不等于销毁——用户想回看
      * 「它当时到底在想什么」时就靠这份底稿。
@@ -803,27 +1026,55 @@ class ChatUi(
      * 一直在干活。压暗、缩小、只留最近一段：它是过程不是结论，不能抢正文的位置。
      */
     fun appendThinking(delta: String) {
-        val v = thinkView ?: run {
-            dropEmpty()
-            finishProcess()
-            openBubble = null
-            thinkText.setLength(0)
-            // 新一段思考开始 = 上一轮彻底翻篇，它的小结不再属于「当前这一轮」
-            collapsedThink = null
-            thinkStartAt = System.currentTimeMillis()
-            val t = Ui.text(act, "", 12.5f, Ui.INK3).apply {
-                setLineSpacing(dp(3).toFloat(), 1f)
-                setPadding(dp(2), dp(4), dp(2), dp(4))
-                maxWidth = (act.resources.displayMetrics.widthPixels * 0.84f).toInt()
-            }
-            feed.addView(t, Ui.margin(act, top = 6, bottom = 2))
-            thinkView = t
-            t
-        }
+        if (delta.isEmpty()) return
+        val v = thinkView ?: attachThink()
         thinkText.append(delta)
         val shown = thinkText.toString()
         v.text = if (shown.length > 400) "…" + shown.takeLast(400) else shown
         scrollDown()
+    }
+
+    /**
+     * 开始（或接着写）本轮的思考行。
+     *
+     * 已经有本轮的那一条，就把它从「一行小结」换回流式正文，新一段直接续在后面；
+     * 没有才新建。整轮只有一条，所以 [turnPieces] 里也只记一次。
+     */
+    private fun attachThink(): android.widget.TextView {
+        thinkStartAt = System.currentTimeMillis()
+        turnThink?.let { v ->
+            // 上一段已经收起过（tag 里是那一小段的全文）：不摘掉的话，
+            // 下面重算的全文会和旧 ThinkRef 打架，展开看到的是残缺内容。
+            v.tag = null
+            v.setOnClickListener(null)
+            v.gravity = Gravity.START
+            // 挪到列表末尾再接着写：这一轮中间已经插进了回答卡和工具卡，
+            // 留在原位的话新一段思考会写在屏幕上方看不见的地方——
+            // 用户看到的就是「状态写着正在思考，屏幕上什么都不动」。
+            (v.parent as? ViewGroup)?.let { p ->
+                if (p === feed) {
+                    feed.removeView(v)
+                    feed.addView(v, Ui.margin(act, top = 6, bottom = 2))
+                }
+            }
+            thinkView = v
+            return v
+        }
+        dropEmpty()
+        finishProcess()
+        openBubble = null
+        thinkText.setLength(0)
+        thinkMs = 0
+        val t = Ui.text(act, "", 12.5f, Ui.INK3).apply {
+            setLineSpacing(dp(3).toFloat(), 1f)
+            setPadding(dp(2), dp(4), dp(2), dp(4))
+            maxWidth = (act.resources.displayMetrics.widthPixels * 0.84f).toInt()
+        }
+        feed.addView(t, Ui.margin(act, top = 6, bottom = 2))
+        thinkView = t
+        turnThink = t
+        turnPieces.add(t)
+        return t
     }
 
     /**
@@ -837,24 +1088,23 @@ class ChatUi(
     fun endThinking() {
         val v = thinkView ?: return
         val n = thinkText.length
-        val ms = System.currentTimeMillis() - thinkStartAt
+        if (thinkStartAt > 0L) thinkMs += System.currentTimeMillis() - thinkStartAt
+        thinkStartAt = 0L
         if (n > 0) {
+            // 整轮的那一条：小结里的字数和耗时都是累计值（下一段会接着往上加）
             v.tag = ThinkRef(
                 thinkText.toString(),
-                "已思考 %d 字 · %.1fs".format(n, ms / 1000.0),
+                "已思考 %d 字 · %.1fs".format(n, thinkMs / 1000.0),
             )
             collapseThinking(v)
             v.setOnClickListener { toggleThinking(v) }
-            // 记入本轮过程件：整轮收工时和工具 chips 一起折进「已完成」那一行
-            turnPieces.add(v)
         } else {
             feed.removeView(v)
+            turnPieces.remove(v)
+            turnThink = null
         }
         thinkView = null
-        thinkText.setLength(0)
-        // 收起后的那一行也算「这一轮的痕迹」：网络断了要重来时得一起撤，
-        // 否则屏幕上会留着一条「▸ 已思考 2579 字」，而那份思考已经被重试覆盖了。
-        collapsedThink = if (n > 0) v else null
+        // thinkText 不清：这一轮后面还可能再想，接着往同一条里写
     }
 
     /**
@@ -882,8 +1132,17 @@ class ChatUi(
         turnPieces.add(v)
     }
 
-    /** 上一次「收起成一行」的思考小结。只在当前这一轮内有效，重来或下一轮都会换。 */
-    private var collapsedThink: android.widget.TextView? = null
+    /**
+     * 断掉这一轮思考行的所有引用。视图本身留不留由调用方决定：
+     * 「翻篇」（下一轮）让它留在折叠体里，「作废重来」要先 removeView。
+     */
+    private fun forgetThink() {
+        thinkView = null
+        turnThink = null
+        thinkText.setLength(0)
+        thinkMs = 0
+        thinkStartAt = 0L
+    }
 
     /**
      * 这一轮作废重来（网络断了，客户端要重发同一条请求）。
@@ -893,12 +1152,13 @@ class ChatUi(
      * 看起来就像两条回答。只撤「正在流」的那条，前面几轮答完的气泡一律不动。
      */
     fun restartTurn() {
-        collapsedThink?.let { feed.removeView(it) }
-        collapsedThink = null
-        thinkView?.let { feed.removeView(it) }
-        thinkView = null
-        thinkText.setLength(0)
-        thinkStartAt = 0L
+        // 思考行整轮只有一条（见 attachThink），撤它一次就够；
+        // turnPieces 里也得摘掉，否则折叠本轮时会把它当过程件再挂回来。
+        turnThink?.let {
+            feed.removeView(it)
+            turnPieces.remove(it)
+        }
+        forgetThink()
         openBubble?.let { feed.removeView(it) }
         openBubble = null
         openRaw = null
@@ -1004,6 +1264,9 @@ class ChatUi(
     }
 
     fun appendAssistant(delta: String) {
+        // 空增量一个气泡都不该起：上游思考阶段的 chunk 会带 content:null，
+        // 以前这里会先建一张空气泡、再收掉思考行，一轮刷出一屏空白卡。
+        if (delta.isEmpty()) return
         if (openBubble == null) {
             addAssistant(delta)
             return
@@ -1034,9 +1297,8 @@ class ChatUi(
 
     fun closeAssistant() {
         endThinking()
-        // 这一轮已经收尾了，思考小结属于「已完成」的痕迹——之后哪怕网络断了要重来，
-        // 也只该撤正在流的那一轮，不能把这条已完成的记录一起带走。
-        collapsedThink = null
+        // 思考行不收引用：这一轮还没完（工具跑完还要接着想），下一段思考要续在同一条里。
+        // 只有 addUser / collapseTurn（真正翻篇）和 restartTurn（作废）才断它。
         openRaw?.toString()?.takeIf { it.isNotBlank() }?.let { lastAnswer = it }
         openBubble = null
         openRaw = null
@@ -1241,9 +1503,7 @@ class ChatUi(
         }
         tv.text = sb
         // 有链接才挂 movement method——不挂的话普通点击/长按原样走气泡自己的逻辑
-        if (sb.getSpans(0, sb.length, ClickableSpan::class.java).isNotEmpty()) {
-            tv.movementMethod = LinkOnlyMovement()
-        }
+        LinkTaps.enable(tv)
     }
 
     /** 单个 Markdown 块 → span 序列。流式（整段一个 TextView）和富渲染共用。 */
@@ -1357,16 +1617,41 @@ class ChatUi(
                     typeface = Typeface.DEFAULT_BOLD
                     textSize = if (b.level <= 1) 16.5f else if (b.level == 2) 15f else 14.5f
                     setLineSpacing(dp(3).toFloat(), 1f)
+                    LinkTaps.enable(this)
                 }
-                "code" -> TextView(act).apply {
-                    // 围栏内原样保留：行间补换行，缩进和空行都活着
-                    text = b.lines.joinToString("\n") { l -> l.joinToString("") { it.text } }
-                    setTextColor(Ui.CODE_FG)
-                    textSize = 12.5f
-                    typeface = Typeface.MONOSPACE
-                    setLineSpacing(dp(2).toFloat(), 1f)
-                    background = Ui.solid(act, Ui.CODE_BG, 12)
-                    setPadding(dp(12), dp(10), dp(12), dp(10))
+                "code" -> {
+                    val code = TextView(act).apply {
+                        // 围栏内原样保留：行间补换行，缩进和空行都活着
+                        text = b.lines.joinToString("\n") { l -> l.joinToString("") { it.text } }
+                        setTextColor(Ui.CODE_FG)
+                        textSize = 12.5f
+                        typeface = Typeface.MONOSPACE
+                        setLineSpacing(dp(2).toFloat(), 1f)
+                        // 头条在上面：代码块只圆下面的角
+                        background = Ui.solidRadii(act, Ui.CODE_BG, intArrayOf(0, 0, 12, 12))
+                        setPadding(dp(12), dp(10), dp(12), dp(10))
+                    }
+                    // 头条照豆包的代码块改（2026-11-24）：左边语言名，右边「复制」一键进剪贴板。
+                    // 之前复制一整段代码要长按卡片→「选择文字」拖半天，要代码的题一次一拖太苦。
+                    val copy = Ui.text(act, "复制", 12f, Ui.CODE_FG).apply {
+                        val pad = dp(10)
+                        setPadding(pad, dp(6), pad, dp(6))
+                        setOnClickListener { copyAnswer(code.text.toString()) }
+                    }
+                    Ui.column(act).apply {
+                        background = Ui.solid(act, Ui.CODE_BG, 12)
+                        clipToOutline = false
+                        addView(LinearLayout(act).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            gravity = Gravity.CENTER_VERTICAL
+                            background = Ui.solidRadii(act, Ui.CODE_BAR, intArrayOf(12, 12, 0, 0))
+                            setPadding(dp(12), dp(4), dp(4), dp(4))
+                            addView(Ui.text(act, b.lang.ifBlank { "代码" }, 11.5f, Ui.CODE_DIM))
+                            addView(View(act), LinearLayout.LayoutParams(0, 1, 1f))
+                            addView(copy)
+                        })
+                        addView(code)
+                    }
                 }
                 "ul", "ol" -> listBlock(b, grouped)
                 "quote" -> Ui.text(act, "", 14f, Ui.INK2).apply {
@@ -1374,12 +1659,14 @@ class ChatUi(
                     background = Ui.solid(act, Ui.SOFT, 12)
                     setLineSpacing(dp(5).toFloat(), 1f)
                     setPadding(dp(12), dp(9), dp(12), dp(9))
+                    LinkTaps.enable(this)
                 }
                 "hr" -> View(act).apply { background = Ui.solid(act, Ui.CARD_LINE, 1) }
                 // p / table：span 渲染照旧（表格收成的紧凑行挂悬挂缩进）
                 else -> Ui.text(act, "", 14.5f, Ui.INK).apply {
                     text = spansOf(b)
                     setLineSpacing(dp(7).toFloat(), 1f)
+                    LinkTaps.enable(this)
                 }
             }
             val lp = LinearLayout.LayoutParams(
@@ -1448,6 +1735,7 @@ class ChatUi(
                 text = item
                 setLineSpacing(dp(4).toFloat(), 1f)
                 setPadding(0, 0, 0, dp(6))
+                LinkTaps.enable(this)
             }, LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT))
@@ -1464,24 +1752,9 @@ class ChatUi(
     }
 
     /**
-     * 只在手指真压住链接时接管触摸。
-     *
-     * LinkMovementMethod 会把整个 TextView 的 DOWN/MOVE/UP 都吃掉，气泡的
-     * 长按菜单（复制/分享/引用）跟着一起废——这个是 2026-11-19 加链接时差点踩的坑。
-     * 这里先做命中测试：压的不是链接就返回 false，事件原样落回 TextView 自己的手势。
+     * 只在手指真压住链接时接管触摸——实现搬到了 [LinkTaps]（阅读页要用同一套判定，
+     * 抄一份必然分叉）。这里留个指针，免得后来人又在 ChatUi 里找。
      */
-    private class LinkOnlyMovement : LinkMovementMethod() {
-        override fun onTouchEvent(widget: TextView, buffer: Spannable, event: MotionEvent): Boolean {
-            val layout = widget.layout ?: return false
-            val x = event.x.toInt() + widget.scrollX - widget.totalPaddingLeft
-            val y = event.y.toInt() + widget.scrollY - widget.totalPaddingTop
-            if (x < 0 || y < 0 || x > layout.width || y > layout.height) return false
-            val line = layout.getLineForVertical(y)
-            val off = layout.getOffsetForHorizontal(line, x.toFloat())
-            val hit = buffer.getSpans(off, off, ClickableSpan::class.java)
-            return if (hit.isEmpty()) false else super.onTouchEvent(widget, buffer, event)
-        }
-    }
 
     /** 一行里的段：粗体、行内代码各自上 span；baseColor 供引用行整体降调。 */
     private fun appendSegs(sb: SpannableStringBuilder, segs: List<Marked.Seg>, baseColor: Int = Ui.INK) {
@@ -1514,15 +1787,8 @@ class ChatUi(
         }
     }
 
-    /** 点正文里的链接：交给浏览器。没装浏览器或链接非法就弹个提示，别无声无息。 */
-    private fun openLink(url: String) {
-        val u = if (url.startsWith("http://") || url.startsWith("https://")) url else "https://$url"
-        try {
-            act.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(u)))
-        } catch (e: Exception) {
-            android.widget.Toast.makeText(act, "打不开这个链接", android.widget.Toast.LENGTH_SHORT).show()
-        }
-    }
+    /** 点正文里的链接：交给浏览器（补 scheme、兜底提示都在 [LinkTaps.open] 里）。 */
+    private fun openLink(url: String) = LinkTaps.open(act, url)
 
     // ------------------------------------------------------------ 过程折叠
 
@@ -1706,8 +1972,8 @@ class ChatUi(
         openBubble = null
         openRaw = null
         openRef = null
-        // 思考小结行也折进去了，这个引用不能再留给 restartTurn 用（它只管本轮）
-        collapsedThink = null
+        // 思考行也折进去了，引用不能再留给下一轮：整轮一条，翻篇就断
+        forgetThink()
         // 上面那批 chip 已经挪进折叠体，toolStack 里的引用也失效了；
         // 不清掉，下一轮 finishTool 会把「完成态」刷到一个看不见的旧卡片上。
         toolStack.clear()
@@ -1838,6 +2104,204 @@ class ChatUi(
         return " · ${f.length()} 字节"
     }
 
+    // ------------------------------------------------------------ 浏览器状态卡
+
+    /**
+     * 状态卡上的几个控件。更新时只改字和颜色，**不重建视图**——
+     * 每步操作后都重建的话，十分钟下来屏幕一直在闪。
+     */
+    private inner class BrowserCardView(
+        val box: LinearLayout,
+        val dot: View,
+        val title: TextView,
+        val state: TextView,
+        val url: TextView,
+        val thumb: ImageView,
+        /** 「加载中…」占位：首图进来之前露着，图一到就收起。 */
+        val thumbHint: TextView,
+        val openBtn: TextView,
+        val pauseBtn: TextView,
+        val endBtn: TextView,
+        val taskId: Long,
+        /** 手机浏览器（`local`）还是服务器浏览器（[RelayCard.KIND]）。 */
+        val kind: String = "local",
+    ) {
+        var thumbPath = ""
+        var ended = false
+    }
+
+    /**
+     * 画/更新一张浏览器状态卡（原地更新，不新发消息）。
+     *
+     * 为什么长在消息流里而不是悬浮窗：悬浮窗要 SYSTEM_ALERT_WINDOW，还得自己管生命周期，
+     * 而这张卡的全部意义就是「聊天里有个地方能看见它、点回去」。缩略图只给人看，
+     * 不进模型上下文——模型看页面走 browser_state / browser_shot。
+     */
+    fun browserCard(s: BrowserCard.Snapshot) {
+        val isRelay = s.kind == RelayCard.KIND
+        val cur = if (isRelay) relayBcard else bcard
+        // 新任务：旧卡转灰，位置留着当历史，不再管理它
+        if (cur != null && cur.taskId != s.taskId) {
+            markBrowserCardEnded(cur)
+            if (isRelay) relayBcard = null else bcard = null
+        }
+        val held = if (isRelay) relayBcard else bcard
+        val v = held ?: run {
+            val n = buildBrowserCard(s)
+            if (isRelay) relayBcard = n else bcard = n
+            dropEmpty()
+            feed.addView(n.box, Ui.margin(act, top = 8, bottom = 6))
+            scrollDown()
+            n
+        }
+        applyBrowserCard(v, s)
+    }
+
+    /** 会话清空（新建/切换）时断掉引用：残留的卡片指向已经脱离 feed 的 view。 */
+    private fun resetBrowserCard() {
+        bcard = null
+        relayBcard = null
+    }
+
+    private fun buildBrowserCard(s: BrowserCard.Snapshot): BrowserCardView {
+        val card = Ui.column(act)
+        card.background = Ui.solid(act, Ui.GLASS, 16, 0x99A9C4E8.toInt(), 1)
+
+        val head = Ui.row(act)
+        head.setPadding(dp(13), dp(11), dp(13), dp(4))
+        val dot = View(act).apply { background = Ui.solid(act, Ui.BRAND, 5) }
+        head.addView(dot, LinearLayout.LayoutParams(dp(8), dp(8)).apply { rightMargin = dp(8) })
+        val title = Ui.text(act, "", 12.5f, Ui.INK, true).apply {
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        head.addView(title, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val state = Ui.text(act, "", 11f, Ui.BRAND, true)
+        head.addView(state, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        card.addView(head)
+
+        val url = Ui.text(act, "", 11.5f, Ui.INK3).apply {
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+            setPadding(dp(13), 0, dp(13), dp(8))
+        }
+        card.addView(url)
+
+        // 缩略图：直接用 browser_shot 那张落盘图，卡片里只显示，不另存一份。
+        // 图还没来（页面正在加载）时挂一个浅灰占位，别让卡片一出来是个空洞——
+        // 用户会以为截不着图，其实只是页面还没画完。
+        val thumbBox = android.widget.FrameLayout(act).apply {
+            minimumHeight = dp(96)
+            background = Ui.solid(act, Ui.GLASS_SOFT, 10)
+        }
+        val thumbHint = Ui.text(act, "加载中…", 11f, Ui.INK3).apply { gravity = Gravity.CENTER }
+        thumbBox.addView(thumbHint, android.widget.FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        val thumb = ImageView(act).apply {
+            adjustViewBounds = true
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            visibility = View.GONE
+        }
+        thumbBox.addView(thumb, android.widget.FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP))
+        card.addView(thumbBox, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            leftMargin = dp(13); rightMargin = dp(13)
+        })
+
+        val btns = Ui.row(act)
+        btns.setPadding(dp(11), dp(9), dp(11), dp(11))
+        fun pill(label: String, primary: Boolean, onClick: () -> Unit): TextView {
+            val tv = Ui.text(act, label, 11.5f, if (primary) Color.WHITE else Ui.INK, primary)
+            tv.gravity = Gravity.CENTER
+            tv.setPadding(dp(12), dp(7), dp(12), dp(7))
+            tv.background = if (primary) Ui.solid(act, Ui.BRAND, 13)
+            else Ui.solid(act, Ui.GLASS, 13)
+            tv.setOnClickListener { onClick() }
+            btns.addView(tv, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                .apply { rightMargin = dp(6) })
+            return tv
+        }
+        val openBtn = pill(if (s.kind == RelayCard.KIND) "看直播" else "回到浏览器", true) {
+            onBrowserAction(if (s.kind == RelayCard.KIND) "relay_open" else "open")
+        }
+        val pauseBtn = pill("暂停", false) { onBrowserAction("pause_toggle") }
+        val endBtn = pill("结束", false) { onBrowserAction("end") }
+        // 服务器那张卡整张可点：它就是直播入口，不该逼用户去瞄一个药丸按钮。
+        // 本地那张不加——页面上本来就有一堆可点区域，整卡响应会误触「回到浏览器」。
+        if (s.kind == RelayCard.KIND) {
+            card.setOnClickListener { onBrowserAction("relay_open") }
+        }
+        card.addView(btns)
+
+        return BrowserCardView(
+            card, dot, title, state, url, thumb, thumbHint, openBtn, pauseBtn, endBtn, s.taskId, s.kind,
+        )
+    }
+
+    private fun applyBrowserCard(v: BrowserCardView, s: BrowserCard.Snapshot) {
+        val relay = s.kind == RelayCard.KIND
+        v.title.text = s.headline
+        // 服务器任务多一段「3/7」：状态词说的是「还在跑」，步数说的是「跑到哪了」
+        val word = if (s.steps.isNotEmpty()) "${s.state} · ${s.steps}" else s.state
+        v.state.text = if (s.paused && s.why.isNotEmpty() && !s.ended) "${s.state} · ${s.why}" else word
+        val tint = when (s.state) {
+            BrowserCard.TAKEN -> 0xFFB4693F.toInt()
+            BrowserCard.RUNNING -> Ui.BRAND
+            else -> Ui.INK3
+        }
+        v.state.setTextColor(tint)
+        v.dot.background = Ui.solid(act, tint, 5)
+        v.url.text = s.shortUrl.ifEmpty { if (relay) "等待第一步" else "还没打开网页" }
+        v.pauseBtn.text = if (s.canResume) "继续" else "暂停"
+        // 结束了就没有「回到浏览器 / 看直播」可点：页面早被释放，点进去只会是一张空白页
+        v.openBtn.visibility = if (s.ended) View.GONE else View.VISIBLE
+        // 服务器任务不归手机管：暂停要人去直播页里操作，结束也在服务器的直播页上，
+        // 这两个按钮在这张卡上没有意义，放上去只会点出一串对不上的结果。
+        v.pauseBtn.visibility = if (s.ended || relay) View.GONE else View.VISIBLE
+        v.endBtn.visibility = if (s.ended || relay) View.GONE else View.VISIBLE
+        v.box.alpha = if (s.ended) 0.6f else 1f
+        if (s.thumb.isNotEmpty() && s.thumb != v.thumbPath) loadBrowserThumb(v, s.thumb)
+        if (s.ended) v.ended = true
+    }
+
+    /** 旧卡转灰：它代表的那个任务已经过去了，留在屏幕上只作痕迹。 */
+    private fun markBrowserCardEnded(v: BrowserCardView) {
+        v.state.text = BrowserCard.ENDED
+        v.state.setTextColor(Ui.INK3)
+        v.dot.background = Ui.solid(act, Ui.INK3, 5)
+        v.openBtn.visibility = View.GONE
+        v.pauseBtn.visibility = View.GONE
+        v.endBtn.visibility = View.GONE
+        v.box.alpha = 0.6f
+        v.ended = true
+    }
+
+    /**
+     * 缩略图解码。1080 宽的 JPEG 解一次几十毫秒，别放主线程；
+     * 回来后还要再核一遍「这张卡还在、要的还是同一张图」，否则切任务时会张冠李戴。
+     */
+    private fun loadBrowserThumb(v: BrowserCardView, path: String) {
+        v.thumbPath = path
+        val dir = act.getExternalFilesDir(null) ?: act.filesDir
+        Thread {
+            val bmp = runCatching {
+                val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = 2 }
+                android.graphics.BitmapFactory.decodeFile(java.io.File(dir, path).absolutePath, opts)
+            }.getOrNull() ?: return@Thread
+            act.runOnUiThread {
+                if ((bcard === v || relayBcard === v) && v.thumbPath == path) {
+                    v.thumb.setImageBitmap(bmp)
+                    v.thumb.visibility = View.VISIBLE
+                    // 首图到了：占位让位（图没来就一直是「加载中…」，不会是个空洞）
+                    v.thumbHint.visibility = View.GONE
+                }
+            }
+        }.apply { isDaemon = true }.start()
+    }
+
     fun addImage(bitmap: Bitmap) {
         val holder = ImageView(act).apply {
             setImageBitmap(bitmap)
@@ -1845,6 +2309,9 @@ class ChatUi(
             scaleType = ImageView.ScaleType.FIT_START
             clipToOutline = true
             background = Ui.solid(act, Ui.GLASS_SOFT, 14)
+            // 缩略图能点开看大图、能存相册（2026-11-23 用户反馈：图能看到但点不开存不了，
+            // 内联图原来是个纯 ImageView，没有任何点击处理）
+            setOnClickListener { ImageViewer.open(act, bitmap) }
         }
         feed.addView(holder, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1884,14 +2351,16 @@ class ChatUi(
      * 顶栏胶囊上的模型名。切换后由 [MainActivity] 回填，别再让界面显示一个
      * 写死的常量——那是用户「看不到模型」的直接原因。
      *
-     * 文字统一由 [ModelRegistry.Option.summary] 生成（"Hy4 flash · 免费"），
-     * 界面上不会再出现第二种拼法。
+     * 文字由 [ResolvedModel.pill] 生成：默认通道写「Hy4 flash · x0.00」（倍率原样显示，
+     * 不再翻成「免费」——活动一停那句话就是假的），
+     * 只有自定义通道才带「天翼·Xing4.1」前缀。胶囊宽度只有屏宽 42%，
+     * 一律加前缀会让默认通道的名字被截掉。
      */
-    fun setModel(option: ModelRegistry.Option = ModelRegistry.resolve(AgentHost.modelId())) {
-        modelChip.text = "✦ ${option.summary()} ⌄"
+    fun setModel(selection: ResolvedModel = AgentHost.selection()) {
+        modelChip.text = "✦ ${selection.pill()} ⌄"
         // 空状态页还挂着的话，底部的「当前模型 xx」也要跟着换——
         // 切完模型回到新会话第一屏，看到的还是旧名字就很迷惑。
-        modelHint?.text = "当前模型 ${option.label} · 点顶部模型名可切换"
+        modelHint?.text = "当前模型 ${selection.label} · 点顶部模型名可切换"
     }
 
     fun setEnabled(enabled: Boolean) {
@@ -1899,8 +2368,54 @@ class ChatUi(
         sendButton.alpha = if (enabled) 1f else 0.4f
     }
 
+    /**
+     * 新内容来了，要不要跟着滚到底。
+     *
+     * **只有用户本来就贴着底才跟**。原来这里无条件 `fullScroll`，于是任务跑着的时候
+     * 想往上翻一眼浏览器卡，下一句「正在思考…」又被拽回底部，怎么都翻不上去
+     * （2026-12-08 真机反馈）。判断收在这一个函数里，十几处调用点不用改。
+     *
+     * 没跟的时候不动列表，只在右下角露一个「回到底部」；用户自己滑回底部，
+     * [syncJump] 就把按钮收起来，下次又照常跟随。
+     */
     private fun scrollDown() {
-        scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+        // 在 `post` 之前先量：这一刻新加的那块还没布局，量的**还是加之前的高度**，
+        // 正好回答「加内容之前用户在不在底部」。放到 post 里量就成了「加完之后在不在底部」，
+        // 追加一张高卡/一张大图时会被判成「用户翻上去了」，反而不再跟随。
+        val stick = atBottom()
+        scroll.post {
+            if (!stick) {
+                syncJump()
+                return@post
+            }
+            snapToBottom()
+            // 刚加进来的那一块这一刻往往还没量过高度（加的是一张图、一张卡时差得尤其多），
+            // 等它量完再补一次，否则每来一个高一点的东西，用户就被落在底部外面一截。
+            scroll.post { if (atBottom()) snapToBottom() }
+        }
+    }
+
+    /** 当前是不是还贴着底（阈值见 [ChatScroll.SLACK_DP]）。 */
+    private fun atBottom(): Boolean {
+        val content = scroll.getChildAt(0)?.height ?: 0
+        return ChatScroll.atBottom(content, scroll.scrollY, scroll.height, dp(ChatScroll.SLACK_DP))
+    }
+
+    private fun snapToBottom() {
+        scroll.fullScroll(View.FOCUS_DOWN)
+        syncJump()
+    }
+
+    private fun jumpToBottom() {
+        scroll.post { snapToBottom() }
+    }
+
+    /** 浮钮只在「确实翻上去了」时露脸：贴着底就没必要占着屏幕右下角。 */
+    private fun syncJump() {
+        val want = scroll.height > 0 && !atBottom()
+        if (want == jumpShowing) return
+        jumpShowing = want
+        jumpBtn.visibility = if (want) View.VISIBLE else View.GONE
     }
 
     /**
@@ -1910,9 +2425,7 @@ class ChatUi(
      * 「换模型到底生效没有」看底栏，想留下这轮结果看操作行。
      */
     fun showRoundSummary(servedModel: String?, fallback: String, usage: String) {
-        val who = servedModel ?: "$fallback（服务端未回传）"
-        footer.text = "上一轮由 $who 回答" + if (usage.isEmpty()) "" else " · $usage"
-        footer.setTextColor(if (servedModel == null) Ui.WARN else Ui.INK3)
+        // 底部提示行已删（单人使用不需要）：谁答的/用量只留在轮末操作行右端
 
         val ans = lastAnswer ?: return
         if (ans.length < 8) return  // 一句话的回答不值得配一排按钮
@@ -1950,17 +2463,23 @@ class ChatUi(
             setOnClickListener { onClick() }
         }
 
+    /** 历史遗留接口：提示行已删，保留空实现给 MainActivity 的调用点。 */
     fun resetFooter() {
-        footer.text = HINT
-        footer.setTextColor(Ui.INK3)
     }
 
     private fun dp(value: Int): Int = Ui.dp(act, value)
 
-    companion object {
-        private const val HINT = "它会在动手前先读屏 · 付款、密码这类操作会先问你"
-    }
+    companion object
 }
+
+/**
+ * 一份待发文件：名字给人看，正文只给模型。
+ *
+ * 放在顶层（而不是 ChatUi 内部 private）是因为分享入口要构造它；
+ * 内部 private 类在别的类里写不出来，那一步会直接编译不过。
+ * 也不能标 internal：ChatUi.setPendingFiles 是 public 的，参数类型跟着得是 public。
+ */
+data class PendingFile(val name: String, val text: String)
 
 /**
  * 语音输入键的图标：Canvas 手绘的描边话筒（对照 Muse 截图定的稿）。
@@ -2051,6 +2570,94 @@ private class PlusIconView(context: Context) : View(context) {
         } else {
             c.drawLine(cx - half, cy - half, cx + half, cy + half, p)
             c.drawLine(cx - half, cy + half, cx + half, cy - half, p)
+        }
+    }
+}
+
+/**
+ * 附件弹出菜单的行图标（0=相机 1=相册 2=文件）。Canvas 描边——emoji 是彩色位图，
+ * 跟白灰菜单卡不搭（真机反馈，同 PlusIconView 口径）。
+ */
+private class AttachMenuIconView(context: Context, private val shape: Int) : View(context) {
+
+    private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+        color = Ui.INK
+    }
+
+    override fun onDraw(c: Canvas) {
+        p.strokeWidth = width * 0.075f
+        val l = width * 0.12f
+        val r = width - l
+        val t = height * 0.12f
+        val b = height - t
+        when (shape) {
+            // 相机：机身圆角矩形 + 顶上取景凸起 + 镜头圆
+            0 -> {
+                val rr = width * 0.18f
+                val bodyTop = t + height * 0.16f
+                c.drawRoundRect(l, bodyTop, r, b, rr, rr, p)
+                val bump = Path()
+                bump.moveTo(l + width * 0.26f, bodyTop)
+                bump.lineTo(l + width * 0.32f, t)
+                bump.lineTo(r - width * 0.32f, t)
+                bump.lineTo(r - width * 0.26f, bodyTop)
+                c.drawPath(bump, p)
+                c.drawCircle(width / 2f, (bodyTop + b) / 2f, width * 0.16f, p)
+            }
+            // 相册：边框 + 右上小太阳 + 两座山
+            1 -> {
+                val rr = width * 0.16f
+                c.drawRoundRect(l, t, r, b, rr, rr, p)
+                c.drawCircle(l + width * 0.32f, t + height * 0.28f, width * 0.08f, p)
+                val mt = Path()
+                mt.moveTo(l + width * 0.06f, b - height * 0.08f)
+                mt.lineTo(l + width * 0.42f, height * 0.5f)
+                mt.lineTo(l + width * 0.62f, b - height * 0.14f)
+                c.drawPath(mt, p)
+                val mt2 = Path()
+                mt2.moveTo(l + width * 0.52f, b - height * 0.08f)
+                mt2.lineTo(l + width * 0.74f, height * 0.6f)
+                mt2.lineTo(r - width * 0.06f, b - height * 0.1f)
+                c.drawPath(mt2, p)
+            }
+            // 浏览器：地球（外圆 + 竖椭圆经线 + 赤道）
+            3 -> {
+                val cx = width / 2f
+                val cy = height / 2f
+                val rad = (r - l) / 2f
+                c.drawCircle(cx, cy, rad, p)
+                c.drawOval(
+                    android.graphics.RectF(cx - rad * 0.42f, cy - rad, cx + rad * 0.42f, cy + rad), p
+                )
+                c.drawLine(cx - rad, cy, cx + rad, cy, p)
+            }
+            // 文件：纸张折角 + 三行字
+            else -> {
+                val fold = width * 0.26f
+                val p1 = Path()
+                p1.moveTo(l + fold, t)
+                p1.lineTo(l + fold, t + fold)
+                p1.lineTo(l, t + fold)
+                val p2 = Path()
+                p2.moveTo(l + fold, t)
+                p2.lineTo(r, t)
+                p2.lineTo(r, b)
+                p2.lineTo(l, b)
+                p2.lineTo(l, t + fold)
+                c.drawPath(p2, p)
+                c.drawLine(l + fold, t, l + fold, t + fold, p)
+                c.drawLine(l + fold, t + fold, l, t + fold, p)
+                val lineTop = t + fold + height * 0.18f
+                val step = (b - lineTop - height * 0.05f) / 2f
+                for (i in 0..2) {
+                    val y = lineTop + i * step
+                    val end = if (i == 2) r - width * 0.3f else r - width * 0.14f
+                    c.drawLine(l + width * 0.16f, y, end, y, p)
+                }
+            }
         }
     }
 }

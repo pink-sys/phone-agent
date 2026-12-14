@@ -113,6 +113,10 @@ internal object Ui {
     val CODE_BG = 0xFF2B3245.toInt()
     val CODE_FG = 0xFFDCE2F5.toInt()
 
+    /** 代码块头条（2026-11-24 照豆包改）：比代码底略浅的深条，语言名和「复制」躺在上面。 */
+    val CODE_BAR = 0xFF39415A.toInt()
+    val CODE_DIM = 0xFF9AA5C8.toInt()
+
     // ══ 语义色（低饱和，不抢主色）═══════════════════════════
     val OK = 0xFF3E7D5B.toInt()
     val OK_BG = 0xFFE9F2EC.toInt()

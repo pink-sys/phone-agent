@@ -216,6 +216,16 @@ class KeepAliveService : Service() {
          * 这条是兜底：点一下回对话页看结果。
          */
         fun taskDone(context: Context, summary: String) {
+            notifyEvent(context, "任务完成，回来看看结果", summary, EVENT_NOTIFY_ID)
+        }
+
+        /**
+         * 事件通知：标题 + 正文，多行会展开显示。点一下回对话页。
+         *
+         * @param id 同一 id 会覆盖上一条：任务结果用一个固定 id（只留最近一条），
+         *   每早简报用另一个——两个通知不该互相盖掉。
+         */
+        fun notifyEvent(context: Context, title: String, text: String, id: Int = EVENT_NOTIFY_ID) {
             try {
                 ensureEventChannel(context)
                 val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
@@ -235,17 +245,17 @@ class KeepAliveService : Service() {
                     @Suppress("DEPRECATION")
                     Notification.Builder(context)
                 }
-                val text = summary.replace("\n", " ").take(80)
-                nm.notify(EVENT_NOTIFY_ID, builder
+                nm.notify(id, builder
                     .setSmallIcon(R.drawable.ic_agent)
-                    .setContentTitle("任务完成，回来看看结果")
-                    .setContentText(text)
+                    .setContentTitle(title)
+                    .setContentText(text.replace("\n", " ").take(80))
+                    .setStyle(Notification.BigTextStyle().bigText(text))
                     .setContentIntent(pi)
                     .setAutoCancel(true)
                     .setPriority(Notification.PRIORITY_DEFAULT)
                     .build())
             } catch (e: Exception) {
-                AgentHost.log("完成通知没发出去：${e.message}")
+                AgentHost.log("事件通知没发出去：${e.message}")
             }
         }
 
@@ -253,8 +263,8 @@ class KeepAliveService : Service() {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
             val nm = context.getSystemService(NotificationManager::class.java) ?: return
             if (nm.getNotificationChannel(EVENT_CHANNEL_ID) != null) return
-            val channel = NotificationChannel(EVENT_CHANNEL_ID, "任务结果", NotificationManager.IMPORTANCE_DEFAULT).apply {
-                description = "任务在你离开时跑完，用通知叫你回来看结果"
+            val channel = NotificationChannel(EVENT_CHANNEL_ID, "任务结果与提醒", NotificationManager.IMPORTANCE_DEFAULT).apply {
+                description = "任务跑完、以及每早简报，用通知叫你回来看"
                 setShowBadge(false)
             }
             nm.createNotificationChannel(channel)

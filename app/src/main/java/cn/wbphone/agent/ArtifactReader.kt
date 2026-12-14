@@ -4,7 +4,9 @@ import android.content.Context
 import android.graphics.Typeface
 import android.text.SpannableStringBuilder
 import android.text.Spanned
+import android.text.TextPaint
 import android.text.style.BackgroundColorSpan
+import android.text.style.ClickableSpan
 import android.text.style.ForegroundColorSpan
 import android.text.style.StyleSpan
 import android.view.Gravity
@@ -284,6 +286,7 @@ object ArtifactReader {
     private fun paragraph(act: Context, raw: String): TextView =
         Ui.text(act, inline(raw), 14.5f, Ui.INK).apply {
             setLineSpacing(Ui.dp(act, 3).toFloat(), 1f)
+            LinkTaps.enable(this)
         }
 
     /** 引用块：左主色竖条 + 灰字，不套底色（照 dsh-Go）。 */
@@ -297,6 +300,7 @@ object ArtifactReader {
             Ui.text(act, inline(raw), 13.5f, Ui.INK2).apply {
                 setLineSpacing(Ui.dp(act, 3).toFloat(), 1f)
                 setPadding(Ui.dp(act, 12), Ui.dp(act, 2), 0, Ui.dp(act, 2))
+                LinkTaps.enable(this)
             },
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         )
@@ -328,6 +332,7 @@ object ArtifactReader {
             row.addView(
                 Ui.text(act, inline(raw), 14f, Ui.INK).apply {
                     setLineSpacing(Ui.dp(act, 2).toFloat(), 1f)
+                    LinkTaps.enable(this)
                 },
                 LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             )
@@ -406,6 +411,7 @@ object ArtifactReader {
                 r.addView(
                     Ui.text(act, inline(cell), 12.5f, if (ri == 0) Ui.INK else Ui.INK2, ri == 0).apply {
                         setPadding(Ui.dp(act, 10), Ui.dp(act, 8), Ui.dp(act, 10), Ui.dp(act, 8))
+                        LinkTaps.enable(this)
                     },
                     // 列宽是算出来的定值，不再用 weight——weight 只会按比例瓜分屏宽，
                     // 长内容列一多，短内容列就沦为一条缝
@@ -470,6 +476,20 @@ object ArtifactReader {
                     ssb.setSpan(
                         ForegroundColorSpan(Ui.BRAND), start, ssb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
                     )
+                    // 主色只管「看起来像链接」，能不能点还差一个可点 span——之前这里
+                    // 只有颜色，用户点「原文」什么都不发生。ClickableSpan 跟聊天气泡
+                    // 走同一个 [LinkTaps.open]：补 scheme、没浏览器给提示。
+                    val url = m.groupValues[2]
+                    ssb.setSpan(object : ClickableSpan() {
+                        override fun onClick(widget: View) {
+                            LinkTaps.open(widget.context, url)
+                        }
+
+                        override fun updateDrawState(ds: TextPaint) {
+                            ds.color = Ui.BRAND
+                            ds.isUnderlineText = false
+                        }
+                    }, start, ssb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                 }
                 v.startsWith("**") -> {
                     ssb.append(m.groupValues[1])

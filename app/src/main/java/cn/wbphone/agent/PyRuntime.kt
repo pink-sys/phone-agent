@@ -470,6 +470,10 @@ class PyRuntime(context: Context, private val workDir: File) : Workbench.PyEngin
         private val ROOTFS_URLS = listOf(
             "https://github.com/pink-sys/phone-agent/releases/latest/download/rootfs-arm64-python.tar.gz",
             "https://ghfast.top/https://github.com/pink-sys/phone-agent/releases/latest/download/rootfs-arm64-python.tar.gz",
+            // 固定 tag 兜底：latest 链路要求每个 release 都记得带 rootfs 资产，忘一次就 404
+            // （2026-11-21 v1.5.5~v1.5.7 真断过）。rootfs 内容反正被 ROOTFS_SHA256 钉死，
+            // 指向持有正确哈希的 v1.2.1 永远安全。
+            "https://github.com/pink-sys/phone-agent/releases/download/v1.2.1/rootfs-arm64-python.tar.gz",
         )
 
         /** 下载看门狗：超过这个时间没有收到任何字节就认定卡死，掐断连接重试。 */

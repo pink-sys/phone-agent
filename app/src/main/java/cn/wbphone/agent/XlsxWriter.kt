@@ -51,8 +51,10 @@ object XlsxWriter {
             val s = sheets.optJSONObject(si)
             if (s == null) return err("BAD_ARGS", "sheets[$si] 不是对象")
             val name = s.optString("name", "").trim().ifEmpty { "Sheet${si + 1}" }
-            // Excel 禁的字符：: \ / ? * [ ]，名字也限 31 字——照做，别让 WPS 打不开
-            val safeName = name.replace(Regex("[\\\\/:?*\\[\\]]"), "_").take(31)
+            // Excel 禁的字符：: \ / ? * [ ]，再加引号——名字会进 workbook.xml 的属性，
+            // esc() 不转义引号，留着它就能把属性打断注入 XML，文件直接打不开。
+            // 名字限 31 字——照做，别让 WPS 打不开
+            val safeName = name.replace(Regex("[\\\\/:?*\\[\\]\"]"), "_").take(31)
             if (names.any { it.equals(safeName, ignoreCase = true) }) {
                 return err("BAD_NAME", "sheet 名重复：$safeName。换个名字")
             }

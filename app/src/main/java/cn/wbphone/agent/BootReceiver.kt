@@ -20,7 +20,8 @@ class BootReceiver : BroadcastReceiver() {
         when (intent.action) {
             Intent.ACTION_BOOT_COMPLETED,
             Intent.ACTION_MY_PACKAGE_REPLACED,
-            Intent.ACTION_LOCKED_BOOT_COMPLETED,
+            // 锁屏引导广播不收：没有 directBootAware 声明系统本来就不发，
+            // 且任务文件在凭据加密区，直接启动模式下也读不到——挂在这里纯摆设
             -> Unit
             else -> return
         }
@@ -32,5 +33,10 @@ class BootReceiver : BroadcastReceiver() {
         }
         KeepAliveService.ensureRunning(app)
         A11yKeeper.check(app, force = true)
+        // 补跑先入队（开机醒来那一刻，夜里错过任务正是过期态）；scheduleAll 有
+        // overdue 守卫不会碰这些过期现场，两步不再打架（v1.7.36-38 的教训见两处注释）
+        runCatching { TaskScheduler.catchUpMissed(app) }
+        // 重启后精确闹钟全部丢失：把未过期任务的下一轮重建回来
+        runCatching { TaskScheduler.scheduleAll(app) }
     }
 }

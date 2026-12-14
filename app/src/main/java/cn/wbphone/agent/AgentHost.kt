@@ -60,10 +60,143 @@ object AgentHost {
         Thread(r, "agent-loop").apply { isDaemon = true }
     }
 
+    // 记忆复盘单独一条低优先级线程：它不挡下一轮对话，也不跟任务抢 CPU。
+    private val reviewWorker = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "memory-review").apply {
+            isDaemon = true
+            priority = Thread.MIN_PRIORITY
+        }
+    }
+    private val reviewing: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+
     private lateinit var appContext: Context
     private var settings: AgentSettings? = null
     private var toolbox: PhoneToolbox? = null
     private var client: CloudClient? = null
+    private lateinit var bench: Workbench
+
+    // ---- 不打扰模式（后台虚拟屏）的执行上下文 ----
+    // 前台工具箱是全局单例不动；后台任务另起一个工具箱：设备层换成虚拟屏、
+    // 租约走后台槽、审批闸门独立一份。序号表/坐标系/审批授权各自隔离，
+    // 前台任务永远不被后台任务清表，反过来也是。
+    private var bgToolbox: PhoneToolbox? = null
+
+    // ---- 前台会话的虚拟屏开关（phone_virtual_screen 的记账端） ----
+    // 用户明确点名「虚拟屏/不打扰模式」时，模型调工具进来，会话 id 记在这；
+    // 之后这个会话的所有 phone_* 都打在后台屏上（设备层与租约槽按它分路）。
+    // 只存内存：进程重启或 Shizuku 断了环境本来就复位了，重启后重新点名即可。
+    private val virtualSessions: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+
+    private const val VIRTUAL_ON_NOTE =
+        "你已切到后台虚拟屏（720×1600），用户的物理屏幕不再受影响。" +
+        "用户多半看不到这块屏：进度和结果要通过回复告诉用户，别假设他能看见。" +
+        "此后所有 phone_* 都作用在虚拟屏上，读屏/截图按虚拟屏的尺寸与序号来；" +
+        "phone_intent（闹钟/拨号等系统直连）在虚拟屏不可用，报 UNSUPPORTED 就改用读屏点按；" +
+        "纯金融类应用会被硬性拒绝（微信/QQ 除外，里面的付款动作由审批闸门拦）。操作照常遵循标准循环。" +
+        "任务做完、或用户让你退出时，调 phone_virtual_screen(action=\"off\") 回到物理屏。"
+
+    private const val VIRTUAL_OFF_NOTE =
+        "已退回物理屏。之后的 phone_* 恢复作用于用户手里的真实屏幕；" +
+        "虚拟屏上的序号和截图全部作废，操作前先重新读屏。"
+
+    private fun virtualFail(code: String, message: String): String =
+        JSONObject().put("ok", false).put("code", code).put("error", message).toString()
+
+    /**
+     * 虚拟屏开关的实现端（PhoneToolbox.virtualCtl 转进来）。
+     * enable=true 走环境三道闸（Shizuku 连接、授权、无障碍），每闸一句人话——
+     * 模型要拿这句话原样转告用户怎么修，报错误码等于让它瞎猜。
+     */
+    private fun virtualCtl(owner: String, enable: Boolean): String {
+        if (!enable) {
+            val was = virtualSessions.remove(owner)
+            if (was) PhoneLease.releaseBackground(owner)
+            // 屏留着不拆：拆了设置页就跳「未启动」（用户以为坏了），下次进来还得重建。
+            // 暗态是正常现象（熄屏时系统把屏标 OFF），操作不依赖电源状态。
+            log(if (was) "会话退出虚拟屏，回到物理屏（屏保留）" else "退出虚拟屏：该会话本来就不在虚拟屏上")
+            return JSONObject()
+                .put("ok", true)
+                .put("mode", "physical")
+                .put("note", if (was) VIRTUAL_OFF_NOTE else "你本来就不在虚拟屏上，无需退出。")
+                .toString()
+        }
+        if (!ShizukuClient.running()) {
+            return virtualFail(
+                "SHIZUKU_NOT_RUNNING",
+                "Shizuku 服务没连上月溯（服务在跑也要重启月溯才能收到 binder）。" +
+                    "请用户确认 Shizuku 在运行，然后杀掉月溯重新打开，再试一次",
+            )
+        }
+        if (!ShizukuClient.ready()) {
+            return virtualFail(
+                "SHIZUKU_NOT_AUTHORIZED",
+                "Shizuku 还没授权给月溯。请用户打开月溯的设置页，点「不打扰模式」完成授权",
+            )
+        }
+        if (PhoneAccessibilityService.instance == null) {
+            return virtualFail(
+                "NO_ACCESSIBILITY",
+                "无障碍服务没开启，虚拟屏的读屏用不了。请用户先在系统设置里开启月溯的无障碍服务",
+            )
+        }
+        val created = BackgroundDisplay.ensure(appContext)
+        if (!created.optBoolean("ok")) {
+            return virtualFail(
+                created.optString("code", "CREATE_FAILED"),
+                "虚拟屏建不起来：${created.optString("error")}",
+            )
+        }
+        virtualSessions.add(owner)
+        log("会话进入虚拟屏：displayId=${BackgroundDisplay.displayId}")
+        return JSONObject()
+            .put("ok", true)
+            .put("mode", "virtual")
+            .put("displayId", BackgroundDisplay.displayId)
+            .put("note", VIRTUAL_ON_NOTE)
+            .toString()
+    }
+
+    /** 后台会话 id 前缀：runtime 按它选工具箱（见 [runtime]）。SchedulerService 组会话 id 用。 */
+    val BG_PREFIX = "background:"
+
+    /** 派子代理的公共接缝：前台与后台工具箱共用（子代理只读小循环，与显示无关）。 */
+    private fun subAgentDelegate(): ((goal: String, focus: String, onProgress: (String) -> Unit, isCancelled: () -> Boolean) -> ToolResult) =
+        { goal, focus, onProgress, isCancelled ->
+            val c = client
+            if (c == null) {
+                ToolResult(
+                    "{\"ok\":false,\"code\":\"NO_CLIENT\",\"error\":\"模型客户端还没就绪，这次没有派出去\"}"
+                )
+            } else {
+                SubAgent.run(
+                    client = c,
+                    bench = bench,
+                    goal = goal,
+                    focus = focus,
+                    onProgress = onProgress,
+                    parentCancelled = isCancelled,
+                )
+            }
+        }
+
+    /** 后台设备单例（懒建）。BackgroundDevice 本身无状态（displayId 挂在 BackgroundDisplay 上），一份就够。 */
+    private var bgDevice: BackgroundDevice? = null
+
+    private fun bgDeviceSingleton(): BackgroundDevice = synchronized(runtimeLock) {
+        bgDevice ?: BackgroundDevice(appContext).also { bgDevice = it }
+    }
+
+    /** 后台工具箱（懒建）。设备层是 [BackgroundDevice]，租约走后台槽。 */
+    private fun backgroundToolbox(): PhoneToolbox = synchronized(runtimeLock) {
+        bgToolbox ?: PhoneToolbox(
+            deviceProvider = { _ -> bgDeviceSingleton() },
+            resolvePackage = ::resolvePackage,
+            approval = ApprovalGate(ApprovalUi, ApprovalPolicy(), { log(it) }),
+            workbench = bench,
+            delegate = subAgentDelegate(),
+            backgroundLease = true,
+        ).also { bgToolbox = it }
+    }
 
     @Volatile private var state: State = State.LOGGED_OUT
     @Volatile private var detail: String = ""
@@ -111,12 +244,49 @@ object AgentHost {
             // 引擎常驻注入（isPyOn 挡住开关），status/下载由引擎自己管。
             pyEngine = PyRuntime(appContext, workDir()),
             pyEnabled = { isPyOn() },
+            // MCP 外部工具服务：总开关默认关（配置模型能写、开关只有用户能拨），
+            // 每服务启用名单也在设置存储里——模型往 mcp.json 加新服务只是存着，连不上。
+            mcpEnabled = { settings?.mcpOn == true },
+            mcpAllowed = { name -> settings?.mcpAllowed?.contains(name) == true },
             // 搜索降级链路写进运行日志（「为什么这次全是必应」只能靠这一行回答）
             logger = { log(it) },
+            // 两家搜索的 key：用户填的（Vault），填完立刻生效。传 lambda 而不是取值，
+            // 否则 Workbench 构造那一刻就定死了——它在 App 生命周期里只建一次。
+            tavilyKey = { SearchKeys.get(appContext, SearchKeys.TAVILY) },
+            keenableKey = { SearchKeys.get(appContext, SearchKeys.KEENABLE) },
+            // 被引用图片扫描：images_clean 删图前先查「还有没有历史/索引指着它」。
+            // 会话历史在工作台沙箱外（filesDir/sessions），只有宿主读得到——注入进来。
+            imageRefScan = {
+                val hits = HashSet<String>()
+                fun scan(f: java.io.File) {
+                    if (!f.isFile) return
+                    runCatching { f.readText() }.getOrNull()?.let { text ->
+                        // 「images/img-xxx.jpg」整段路径，或文件名本身（md 里的相对写法）
+                        Regex("images/img-[\\w.-]+").findAll(text).forEach { hits.add(it.value) }
+                        Regex("img-[\\w.-]+\\.(?:jpg|jpeg|png|webp)").findAll(text)
+                            .forEach { hits.add(it.value) }
+                    }
+                }
+                val sessDir = java.io.File(appContext.filesDir, "sessions")
+                sessDir.listFiles()?.filter { it.isFile }?.forEach { scan(it) }
+                val imgDir = java.io.File(workDir(), "images")
+                imgDir.listFiles()?.filter { it.isFile && it.extension == "md" }?.forEach { scan(it) }
+                hits
+            },
+            // 前台浏览器（WebView）。它只在界面上活着：Agent 开页、按编号点填，
+            // 用户能随时接管；App 在后台时这些工具一律拒绝，不会偷偷跑。
+            browser = BrowserPage,
         )
+        this.bench = bench
+        // MCP 后台预热：连接放在 app 启动而不是第一条消息，首发不再干等握手
+        bench.warmUpMcp()
 
         toolbox = PhoneToolbox(
-            deviceProvider = { PhoneAccessibilityService.instance },
+            // 设备层按会话分路：进了虚拟屏的会话给后台屏，其余给物理屏。
+            deviceProvider = { owner ->
+                if (owner in virtualSessions) bgDeviceSingleton()
+                else PhoneAccessibilityService.instance
+            },
             resolvePackage = ::resolvePackage,
             // 提示词管住大方向，闸门管住那几条不能出错的线。
             // 判定 → 问人 → 记授权，都在 ApprovalGate 里，与 UI 无关。
@@ -124,68 +294,15 @@ object AgentHost {
             workbench = bench,
             // 派子代理：用同一个模型客户端，但走一套全新的、只有只读工具的小循环。
             // 中间过程留在那个循环里，主线只拿到结论——这就是「隔离」的全部含义。
-            delegate = { goal, focus, onProgress, isCancelled ->
-                val c = client
-                if (c == null) {
-                    ToolResult(
-                        "{\"ok\":false,\"code\":\"NO_CLIENT\",\"error\":\"模型客户端还没就绪，这次没有派出去\"}"
-                    )
-                } else {
-                    // 流水账不用在这里补：task 本身也是一次工具调用，收尾时
-                    // onToolEnd 会把「名字 + 参数 + 结果摘要」整体记一条。
-                    SubAgent.run(
-                        client = c,
-                        bench = bench,
-                        goal = goal,
-                        focus = focus,
-                        onProgress = onProgress,
-                        parentCancelled = isCancelled,
-                    )
-                }
-            },
+            delegate = subAgentDelegate(),
+            // 虚拟屏：用户明确点名才进（规则写在工具描述与提示词里，闸门管不住这个）。
+            virtualOwner = { it in virtualSessions },
+            virtualCtl = ::virtualCtl,
+            // 定时任务：模型自己把「每天 8 点帮我……」变成一条真任务并开启。
+            scheduleCtl = ::scheduleCtl,
         )
 
-        val tokens = object : TokenSource {
-            override fun accessToken(): String? = Auth.accessToken()
-
-            override fun refresh(): Boolean {
-                return try {
-                    val creds = Auth.credentials() ?: return false
-                    if (creds.refreshToken.isEmpty()) return false
-                    Auth.refresh(creds.refreshToken)
-                    log("令牌已刷新")
-                    true
-                } catch (e: Exception) {
-                    log("刷新令牌失败：${e.message}")
-                    false
-                }
-            }
-        }
-
-        val preferred = ModelRegistry.resolve(settings?.model)
-        // 变量名不用 client：上面 delegate 里那个 client 指的是属性（初始化时才赋值），
-        // 同名会让人以为两边是同一个东西，其实一个是延迟可见的字段。
-        val cloud = CloudClient(
-            baseUrl = Config.BASE_URL,
-            model = preferred.id,
-            tokens = tokens,
-            log = { log(it) },
-            // 每轮现取：设置里改了档位，下一句话就该按新档发。
-            effort = { effortParam() },
-            onEffortRejected = { body ->
-                // 把「哪个模型不认」记下来，同一个模型之后就别再白打一次注定失败的请求。
-                // 服务端原话原样进日志——换模型要不要再试，全靠这句话判断。
-                log("思考深度参数被拒：$body")
-                val id = this.client?.model ?: ""
-                if (id.isNotEmpty()) settings?.effortRejectedFor = id
-                // 流水账也记一笔：这条能解释「低档那一轮为什么反而更慢」——
-                // 它其实是标准档，外加一次白跑的往返。
-                runCatching {
-                    Transcript.append(appContext, ensureSessionId(), TranscriptText.effortReject(body))
-                }
-            },
-        )
-        this.client = cloud
+        this.client = buildClient(selection())
 
         // 单会话时代的历史迁移成第一个会话，只做一次。
         val legacy = ChatStore.load(appContext)
@@ -300,7 +417,10 @@ object AgentHost {
     /** 取（或建）一个会话的运行时。建的时候把落盘的历史装回去。 */
     private fun runtime(id: String): Runtime = synchronized(runtimeLock) {
         runtimes[id]?.let { return it }
-        val l = AgentLoop(client!!, toolbox!!, Config.MAX_TURNS, memory = { topic ->
+        // 后台会话（不打扰模式）用后台工具箱：虚拟屏设备层 + 后台租约槽，
+        // 前台 toolbox 一根手指都不碰——两边才可能真的并行。
+        val box = if (id.startsWith(BG_PREFIX)) backgroundToolbox() else toolbox!!
+        val l = AgentLoop(client!!, box, Config.MAX_TURNS, memory = { topic ->
             // 每次请求现取：这一轮记下的偏好，下一轮就能用上。开关一关立即失效。
             // topic 是本轮用户说的最近几句话，记忆按它挑相关性，不再无脑取最近 20 条。
             if (settings?.memoryOn == true) Memory.digest(workDir(), topic) else ""
@@ -321,6 +441,49 @@ object AgentHost {
                 java.io.File(dir, name).writeText(text)
                 "images/" + name
             }.getOrNull()
+        }, saveBinary = { name, bytes ->
+            // 原图落盘（2026-11-24 改版）：用户发的图 base64 当场解出来写进工作台
+            // images/。以前只落描述文字不落原图，模型要改图时手里没有原图——
+            // 原图是资产，存文件就行，零模型成本。
+            runCatching {
+                val dir = java.io.File(workDir(), "images").apply { mkdirs() }
+                // webp 进门就转 jpg：三处消费端（image_view、pptx_write、docx_write）
+                // 全只认 PNG/JPEG，webp 存得进来用不出去。
+                // （纠正：pptx/docx 的 imageSize 按字节头认，RIFF 直接 IMG_FORMAT 拒掉，
+                // 不会误判成 png——消费端是干净拒绝，问题只是「用不出去」。）
+                // Android 自带 webp 解码：动态 webp 能解出第一帧（转出来是静态图，
+                // 可接受）；带透明通道的先垫白底再压——JPEG 没有透明，直接压会把
+                // 透明区域变黑底，logo/贴纸类图很难看。解不出（损坏文件）才原样存。
+                var stored: String? = null
+                if (name.endsWith(".webp")) {
+                    val decoded = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    if (decoded != null) {
+                        val jpgName = name.removeSuffix(".webp") + ".jpg"
+                        val bmp = if (decoded.hasAlpha()) {
+                            val flat = android.graphics.Bitmap.createBitmap(
+                                decoded.width, decoded.height, android.graphics.Bitmap.Config.ARGB_8888)
+                            flat.eraseColor(0xFFFFFFFF.toInt())
+                            val cv = android.graphics.Canvas(flat)
+                            cv.drawBitmap(decoded, 0f, 0f, null)
+                            decoded.recycle()
+                            flat
+                        } else decoded
+                        java.io.File(dir, jpgName).outputStream().use { out ->
+                            bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 92, out)
+                        }
+                        bmp.recycle()
+                        stored = "images/" + jpgName
+                    }
+                }
+                if (stored == null) {
+                    java.io.File(dir, name).writeBytes(bytes)
+                    stored = "images/" + name
+                }
+                stored
+            }.getOrNull()
+        }, debugLog = { log(it) }, remember = { entry ->
+            // 「记住…」的确定性写入：模型漏调 memory_save 时也不丢（append 自己去重）。
+            if (settings?.memoryOn == true) runCatching { Memory.append(workDir(), entry) }
         })
         runCatching { sessions.load(id) }?.getOrNull()?.let { saved ->
             if (saved.length() > 0) l.restoreHistory(saved)
@@ -400,8 +563,230 @@ object AgentHost {
         }
     }
 
-    /** 包一层，把 onFinished/onError 也同步到宿主状态上；带会话身份（token 用量是按会话算的）。 */
-    private fun inner(rt: Runtime, t: AgentLoop.Listener) = object : AgentLoop.Listener {
+    // ------------------------------------------------------------ 定时任务
+
+    /**
+     * 跑一个定时任务：固定会话 id（scheduled:<taskId>），不绑「当前会话」。
+     *
+     * 与 [ask] 的区别：没有 UI 回调（结果写进会话落盘 + 通知）；
+     * 无人值守的审批档由 SchedulerService 在调用前换好（见 [applyScheduledPolicy]）。
+     * [done] 在任务线程上回调一次，带最终状态与一句话摘要。
+     *
+     * [lockedMode]：锁屏后台模式。开跑那一刻屏幕不能用，整个任务按「只做后台」走——
+     * 工具层拒绝一切 phone_*（见 [PhoneToolbox.setLockedMode]）、提示词里说明情况、
+     * 模型只拿脚本/联网/文件把能做的做完。判定口径在
+     * [SchedulePolicy.backgroundMode]，与调度侧的 WakeLock 用同一份。
+     */
+    fun askScheduled(
+        sessionId: String,
+        text: String,
+        lockedMode: Boolean = false,
+        done: (ok: Boolean, summary: String) -> Unit,
+    ) {
+        if (!Auth.isLoggedIn()) {
+            // 提前 return 时 worker 线程根本不会启动，它的 finally 也就放不了租约；
+            // 调用方（SchedulerService）已经把 handedOff 置 true、跳过自己的清理，
+            // 这行不放就是一把卡到进程重启的死租约（PhoneLease 没有超时）。
+            PhoneLease.release(sessionId)
+            done(false, "还没登录，定时任务没法跑")
+            return
+        }
+        val rt = runtime(sessionId)
+        if (rt.busy) {
+            PhoneLease.release(sessionId)
+            done(false, "上一轮定时任务还没跑完，这次跳过")
+            return
+        }
+        rt.busy = true
+        FloatStatus.taskStart(appContext, rt.id)
+        setState(State.RUNNING, "定时任务执行中")
+        Transcript.append(appContext, rt.id, TranscriptText.user(text, false, emptyList()))
+        A11yKeeper.check(appContext, force = true)
+        // 按会话登记：工具箱是全局单例，同一时刻可能还有别的会话在跑（用户在聊天）。
+        // 用会话 id 而不是全局开关，才不会把别人会话的屏幕工具一起锁死。
+        toolbox?.setLockedMode(rt.id, lockedMode)
+        worker.execute {
+            var ok = false
+            var summary = ""
+            try {
+                rt.loop.run(text, inner(rt, object : AgentLoop.Listener {
+                    // 定时任务没有界面：抽象成员全空实现，结果只经 inner 落流水账/会话/通知
+                    override fun onText(delta: String) {}
+                    override fun onToolStart(name: String, args: JSONObject) {}
+                    override fun onToolEnd(name: String, args: JSONObject, result: String, ok: Boolean) {}
+                    override fun onTurnEnd(turn: Int) {}
+
+                    override fun onFinished(finalText: String, turns: Int, toolCalls: Int) {
+                        ok = true
+                        summary = finalText
+                    }
+
+                    override fun onError(message: String) {
+                        summary = message
+                    }
+                }, alwaysNotify = true), null, lockedMode = lockedMode)
+            } catch (e: Exception) {
+                summary = e.message ?: "运行失败"
+            } finally {
+                rt.busy = false
+                // 先撤锁屏闸：会话可能马上被用户打开接着聊，那时屏幕工具必须立刻可用
+                toolbox?.setLockedMode(rt.id, false)
+                FloatStatus.taskEnd(appContext, rt.id)
+                try {
+                    saveSession(rt.id)
+                } catch (e: Exception) {
+                    log("保存定时任务会话失败：${e.message}")
+                }
+                // 顺序有讲究（外部复盘修正）：先还策略、后放租约。倒过来会在
+                // 「租约已空、闸门还是无人值守档」的窗口里放进下一个任务换档，
+                // 前一个的 restore 会把后一个的档位打回去。
+                // done 回调里跑的是落记录+通知——它抛错不能连锁跳过放租约（N3）：
+                // try/finally 兜底，租约和状态无条件收尾
+                try {
+                    done(ok, summary)
+                } catch (e: Exception) {
+                    log("定时任务收尾回调出错：${e.message}")
+                } finally {
+                    PhoneLease.release(rt.id)
+                    synchronized(runtimeLock) {
+                        if (runtimes.values.none { it.busy }) {
+                            setState(if (Auth.isLoggedIn()) State.READY else State.LOGGED_OUT, "")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * 定时任务工具的实现端（schedule_task）：真正读写任务库、挂/撤闹钟的地方。
+     *
+     * 分工：解析与措辞在 [ScheduleTool]（纯 JVM，能被桌面 harness 整段验），
+     * 这里只做三件需要 Context 的事——读库、写库、让 TaskScheduler 重排下一次。
+     *
+     * 一个刻意的拒绝：**定时任务自己在跑的时候不能再建任务**。每天 8 点的任务每次
+     * 跑都新建一个，一周就七个，而每一个都会继续复制——比失控的脚本更糟，因为它不会停。
+     * 要改周期就让用户说，或者去设置页改。
+     */
+    private fun scheduleCtl(owner: String, args: JSONObject): String {
+        val action = args.optString("action").trim().lowercase()
+        val now = System.currentTimeMillis()
+        return try {
+            val store = TaskScheduler.store(appContext)
+            when (action) {
+                "create" -> {
+                    if (owner.startsWith(SCHEDULED_ID_PREFIX)) {
+                        return ScheduleTool.err(
+                            "SCHEDULE_IN_TASK",
+                            "现在是在跑定时任务，不能再建新任务（会成倍复制）。" +
+                                "要改周期就告诉用户你希望的时间，让他在设置里改"
+                        )
+                    }
+                    when (val p = ScheduleTool.plan(args, now)) {
+                        is ScheduleTool.Plan.Bad -> ScheduleTool.err("BAD_ARGS", p.message)
+                        is ScheduleTool.Plan.Ok -> {
+                            // 全权委托不能从对话里建。一条「以后不用问我」的任务一旦建成，
+                            // 之后每次到点都是免检执行；而被注入的网页只要能让模型说这句话，
+                            // 就等于拿到了一张长期通行证。这一步的确认必须由用户自己在设置页点。
+                            if (p.task.authTier == AuthTier.FULL_DELEGATE) {
+                                return ScheduleTool.err(
+                                    "NEED_USER_CONFIRM",
+                                    "全权委托档只能由用户在设置页里勾选，对话里建不了。" +
+                                        "先用 tier=pause 建好，再让用户进去把授权档改成全权——" +
+                                        "那个确认得他本人点，你不能替他点"
+                                )
+                            }
+                            // 同文同时辰已经有了就别再建一个：模型重试一次就多一条，
+                            // 一周下来列表里七条一模一样的任务，到点七次并发跑。
+                            val same = ScheduleTool.duplicateOf(store.all(), p.task)
+                            if (same != null) {
+                                return ScheduleTool.err(
+                                    "DUPLICATE",
+                                    "已经有同样的任务了：「${same.name}」（${same.scheduleLabel()}，" +
+                                        "id ${same.id}）。不用重复建——要改内容就 cancel 掉这条再建新的，" +
+                                        "改时间可以用 enable/disable"
+                                )
+                            }
+                            TaskScheduler.save(appContext, p.task)
+                            log("定时任务已建：${p.task.name}（${p.task.scheduleLabel()}）")
+                            ScheduleTool.created(p.task, now, p.note)
+                        }
+                    }
+                }
+
+                "list" -> {
+                    // 按下次运行时间排：模型和用户关心的都是「最近哪个先跑」
+                    val ordered = store.all().sortedBy {
+                        if (it.nextRunAt > 0) it.nextRunAt else Long.MAX_VALUE
+                    }
+                    ScheduleTool.listText(ordered, now)
+                }
+
+                "cancel", "delete", "remove" -> when (val f = ScheduleTool.resolve(store.all(), target(args))) {
+                    is ScheduleTool.Found.None -> ScheduleTool.err("NOT_FOUND", f.message)
+                    is ScheduleTool.Found.Many -> ScheduleTool.ambiguous(f.candidates)
+                    is ScheduleTool.Found.One -> {
+                        TaskScheduler.delete(appContext, f.task.id)
+                        log("定时任务已删：${f.task.name}")
+                        ScheduleTool.deleted(f.task)
+                    }
+                }
+
+                "enable", "disable" -> when (val f = ScheduleTool.resolve(store.all(), target(args))) {
+                    is ScheduleTool.Found.None -> ScheduleTool.err("NOT_FOUND", f.message)
+                    is ScheduleTool.Found.Many -> ScheduleTool.ambiguous(f.candidates)
+                    is ScheduleTool.Found.One -> {
+                        val on = action == "enable"
+                        val updated = f.task.copy(enabled = on)
+                        // 走 save 而不是 upsert：开关一拨就得重排闹钟，否则「启用了但不跑」
+                        TaskScheduler.save(appContext, updated)
+                        ScheduleTool.changed(updated, now, on)
+                    }
+                }
+
+                else -> ScheduleTool.err(
+                    "BAD_ARGS",
+                    "action 只认 create / list / cancel / enable / disable"
+                )
+            }
+        } catch (e: Exception) {
+            log("定时任务工具出错：${e.message}")
+            ScheduleTool.err("SCHEDULE_FAILED", "定时任务没操作成：${e.message ?: e.javaClass.simpleName}")
+        }
+    }
+
+    /** 找任务用的键：优先 id，退而用名字（模型有时只记得名字）。 */
+    private fun target(args: JSONObject): String =
+        args.optString("id").trim().ifEmpty { args.optString("name").trim() }
+
+    /**
+     * 定时任务跑之前把闸门换成无人值守档，跑完调 [restoreApprovalPolicy] 换回来。
+     * 闸门是全局一份，一次只应有一个定时任务在改它——SchedulerService 排队且
+     * 等收尾（latch），执行窗口不重叠，换档不会互相打回。
+     */
+    fun applyScheduledPolicy(tier: AuthTier, onAwait: ((ApprovalRequest) -> Unit)?) {
+        val gate = toolbox?.approvalGate() ?: return
+        gate.policy = when (tier) {
+            AuthTier.READ_ONLY -> ApprovalPolicy(autoDenyBlocked = true)
+            AuthTier.FULL_DELEGATE -> ApprovalPolicy(autoApproveBlocked = true)
+            // 2 小时：半夜挂起的审批卡等人解锁后照样能点。曾定 12 小时——挂起期间
+            // 租约一直占着，你自己的交互任务会被 PHONE_BUSY 挡一宿（外部复盘修正）
+            AuthTier.ALLOWLIST, AuthTier.PAUSE_BEFORE_SIDE_EFFECT ->
+                ApprovalPolicy(timeoutSeconds = 2 * 3600)
+        }
+        gate.onAwait = onAwait
+    }
+
+    fun restoreApprovalPolicy() {
+        toolbox?.approvalGate()?.let {
+            it.policy = ApprovalPolicy()
+            it.onAwait = null
+        }
+    }
+
+    /** 包一层，把 onFinished/onError 也同步到宿主状态上；带会话身份（token 用量是按会话算的）。
+     *  [alwaysNotify]：定时任务专用——界面拉不起人也不在手机旁，结果一律走通知。 */
+    private fun inner(rt: Runtime, t: AgentLoop.Listener, alwaysNotify: Boolean = false) = object : AgentLoop.Listener {
 
         override fun onText(delta: String) {
             // 模型在吐字 = 在回答。悬浮窗只认状态不认内容，同一句话不会重复刷。
@@ -551,14 +936,22 @@ object AgentHost {
             log("任务结束：$turns 轮、$toolCalls 次工具调用$used")
             Transcript.append(appContext, rt.id, TranscriptText.assistant(finalText))
             t.onFinished(finalText, turns, toolCalls)
-            returnToUi(finalText)
+            if (alwaysNotify) {
+                KeepAliveService.taskDone(appContext, finalText.ifEmpty { "定时任务跑完了，回来看看结果" })
+            } else {
+                returnToUi(finalText)
+            }
         }
 
         override fun onError(message: String) {
             log("出错：$message")
             Transcript.append(appContext, rt.id, TranscriptText.error(message))
             t.onError(message)
-            returnToUi("任务出错了，回来看看")
+            if (alwaysNotify) {
+                KeepAliveService.taskDone(appContext, "定时任务出错了：$message")
+            } else {
+                returnToUi("任务出错了，回来看看")
+            }
         }
     }
 
@@ -601,6 +994,9 @@ object AgentHost {
     /** 单会话时代迁移过来的那份历史，固定 id，顶在最前面。 */
     private const val LEGACY_SESSION = "legacy"
 
+    /** 定时任务会话 id 的前缀（[SchedulerService] 拼 `scheduled:<taskId>`）。 */
+    private const val SCHEDULED_ID_PREFIX = "scheduled:"
+
     /** 任务里真正落盘用。null（还没初始化）时静默跳过。 */
     private val sessions by lazy {
         SessionStore(File(appContext.filesDir, "sessions")).also { it.logger = { msg -> log(msg) } }
@@ -627,10 +1023,14 @@ object AgentHost {
         return id
     }
 
-    /** 把当前会话的历史落盘。空历史不会留空文件（SessionStore.save 内部处理）。 */
+    /**
+     * 把当前会话的历史落盘。这是「会话边界」（切会话 / 开新会话 / App 进后台），
+     * 顺便尝试一次记忆复盘——只在这里做，避免每轮对话都多一次模型调用。
+     */
     fun saveCurrentSession() {
         val id = currentSessionId() ?: return
         saveSession(id)
+        maybeReviewMemory(id)
     }
 
     /** 把指定会话的运行时历史落盘。会话没跑过（无运行时）就跳过——盘上已有落好的。 */
@@ -638,6 +1038,50 @@ object AgentHost {
         val rt = synchronized(runtimeLock) { runtimes[id] } ?: return
         runCatching { sessions.save(id, rt.loop.exportHistory()) }
             .onFailure { log("保存会话失败：${it.message}") }
+        // 用户已经切走的后台会话跑完了：这时复盘不会打扰他，也不会跟当前对话抢模型。
+        if (id != currentSessionId()) maybeReviewMemory(id)
+    }
+
+    /**
+     * 会话结束复盘：模型读最近对话，挑 1–5 条带标签的记忆写进 memory.md。
+     *
+     * 三道闸：会话不在跑、新增消息够 4 条、距上次复盘 ≥30 分钟。失败静默跳过，
+     * 状态照样记时间——否则每次落盘都会重试一遍失败请求。
+     */
+    private fun maybeReviewMemory(id: String) {
+        if (!::appContext.isInitialized) return
+        if (settings?.memoryOn != true) return
+        val c = client ?: return
+        if (id.startsWith(BG_PREFIX) || id.startsWith("scheduled:")) return
+        val rt = synchronized(runtimeLock) { runtimes[id] } ?: return
+        if (rt.busy) return
+        val history = rt.loop.exportHistory()
+        val file = File(appContext.filesDir, "memory-review.json")
+        val states = MemoryReview.load(file)
+        val now = System.currentTimeMillis()
+        if (!MemoryReview.shouldReview(states[id], history.length(), now)) return
+        if (!reviewing.add(id)) return
+        val prev = states[id]
+        reviewWorker.execute {
+            var done = false
+            try {
+                MemoryReview.review(c, workDir(), history, now) { log(it) }
+                done = true
+                if (Memory.needsReview(workDir())) {
+                    log("长期记忆已有 ${Memory.REVIEW_AT}+ 条，建议在设置页的长期记忆里过一遍")
+                }
+            } catch (e: Exception) {
+                log("记忆复盘异常，跳过：${e.message}")
+            } finally {
+                val latest = MemoryReview.load(file)
+                latest[id] = MemoryReview.State(
+                    if (done) history.length() else (prev?.count ?: 0),
+                    System.currentTimeMillis(),
+                )
+                MemoryReview.save(file, latest)
+                reviewing.remove(id)
+            }
+        }
     }
 
     /**
@@ -795,7 +1239,17 @@ object AgentHost {
     // ------------------------------------------------------------ 技能包
 
     /** 工作台根目录。取不到外部目录时退回内部存储（卸载时一样会清掉）。 */
-    private fun workDir(): File = appContext.getExternalFilesDir(null) ?: appContext.filesDir
+    /** 工作台根目录（= Workbench.root）。UI 侧要往里放附件（zip 落 uploads/），开成公开。 */
+    fun workDir(): File = appContext.getExternalFilesDir(null) ?: appContext.filesDir
+
+    /**
+     * 这个工作台路径是不是登记过的成品。恢复历史时补产物卡用同一份判定——
+     * 实时路径（AgentLoop）只给登记过的成品出卡，中间脚本靠回答点名兜底；
+     * 恢复路径不过滤的话，重进一次就堆回一屏中间产物卡（2026-11-24 实录）。
+     * bench 未初始化（恢复早于 init，理论上不该发生）按 false 走，兜底逻辑还在。
+     */
+    fun isDeliveredArtifact(path: String): Boolean =
+        runCatching { bench.isDelivered(path) }.getOrDefault(false)
 
     /** 当前有哪些技能（设置页列清单用）。读失败就当没有，不要让设置页崩。 */
     fun skillItems(): List<Skill.Item> = runCatching { Skill.scan(workDir()) }.getOrDefault(emptyList())
@@ -820,6 +1274,51 @@ object AgentHost {
             false
         }
         s.disabledSkills = off
+        return nowOn
+    }
+
+    // ------------------------------------------------------------ MCP 服务（设置页用）
+
+    /** mcp.json 里的服务库存：name、url、headers、工具白名单。UI 只管列清单，不碰文件。 */
+    fun mcpServers(): List<McpServer> =
+        runCatching { McpClient.loadConfig(workDir()) }.getOrDefault(emptyList())
+
+    fun mcpOn(): Boolean = settings?.mcpOn == true
+
+    fun setMcpOn(on: Boolean) {
+        settings?.mcpOn = on
+        bench.onMcpSelectionChanged()
+    }
+
+    /** 设置页改过工具白名单后调：清注册表，下一次对话按新名单重连。 */
+    fun refreshMcpRegistration() {
+        bench.onMcpSelectionChanged()
+    }
+
+    /**
+     * 拓展页卡片调 MCP 工具的口子（转发 [Workbench.callMcpForCard]）。
+     * 卡片在 UI 层，不该拿到整个 Workbench——这里开一个窄口子，只放行「服务 + 工具 + 参数」。
+     * 同步阻塞（最长 60 秒），调用方自己放后台线程。
+     */
+    fun callCardTool(server: String, tool: String, args: JSONObject): String =
+        runCatching { bench.callMcpForCard(server, tool, args) }
+            .getOrElse { Mcp.errJson("MCP_FAIL", "工作台还没准备好：${it.message ?: it.javaClass.simpleName}") }
+
+    /** 这个服务被用户启用了吗（没出现在启用名单 = 没启用）。 */
+    fun mcpServerOn(name: String): Boolean = settings?.mcpAllowed?.contains(name) == true
+    /** 单独开关一个 MCP 服务。启用的只是「允许连接」，库存文件不动。 */
+    fun toggleMcpServer(name: String): Boolean {
+        val s = settings ?: return false
+        val allowed = s.mcpAllowed.toMutableSet()
+        val nowOn = if (name in allowed) {
+            allowed.remove(name)
+            false
+        } else {
+            allowed.add(name)
+            true
+        }
+        s.mcpAllowed = allowed
+        bench.onMcpSelectionChanged()
         return nowOn
     }
 
@@ -849,20 +1348,321 @@ object AgentHost {
 
     // ------------------------------------------------------------ 模型
 
-    /** 当前模型 id。认不出来的历史值落回默认，不会把野字符串发出去。 */
-    fun modelId(): String = ModelRegistry.resolve(settings?.model).id
-
-    fun modelLabel(): String = ModelRegistry.labelOf(modelId())
+    /** 用户自己加的通道。取数统一走这里，UI 一加上来就生效。 */
+    private fun customProviders(): List<Provider> = ProviderStore.list(settings)
 
     /**
-     * 切换模型。只影响下一次请求——对话历史和工具定义都不用重发，
-     * 所以跑到一半改也没关系（改完这一轮剩下的调用还是用旧模型答完）。
+     * 当前选择：通道 + 模型。
+     *
+     * 所有读模型的地方都必须走这里，不能直接读 `settings.model`：
+     * 存储值可能是裸 id（老版本）、`providerId/modelId`，或者指向一个已经被删掉的通道。
+     * 解析时统一落回默认，绝不会把野字符串发出去。
      */
-    fun setModel(id: String) {
-        val picked = ModelRegistry.resolve(id)
-        settings?.model = picked.id
-        client?.model = picked.id
-        log("模型已切换：${picked.label}${if (picked.credit.isNotEmpty()) "（${picked.credit}）" else ""}")
+    fun selection(): ResolvedModel = Providers.resolve(settings?.model, customProviders())
+
+    /** 当前模型 id（发给上游的那个）。 */
+    fun modelId(): String = selection().modelId
+
+    fun modelLabel(): String = selection().label
+
+    /** 顶栏胶囊的文字。默认通道不加前缀——加了会截断（宽度只有屏宽 42%）。 */
+    fun modelPill(): String = selection().pill()
+
+    // ---- 通道管理（界面只调这几个，读写细节都收在 ProviderStore 里）
+
+    /** 通道清单，内置排第一。设置页和选择器的页签都从这里取。 */
+    fun providers(): List<Provider> = Providers.all(customProviders())
+
+    /**
+     * 这条通道现在能不能直接发请求。
+     *
+     * 内置看「登录了没」，自定义看「配了 key 没」（[ProviderAuth.None] 的本机服务不需要 key）。
+     * 只在界面上标个状态点用——没配好也允许选中，报错文案会告诉用户缺什么，
+     * 比在界面上把选项灰掉、用户还不知道为什么点不动要好。
+     */
+    fun providerReady(p: Provider): Boolean = when {
+        p.builtin -> Auth.accessToken() != null
+        p.auth is ProviderAuth.None -> true
+        else -> ProviderStore.hasKey(appContext, p.id)
+    }
+
+    /** 某条通道下能选的模型。 */
+    fun optionsOf(providerId: String): List<ResolvedModel> =
+        Providers.options(providerId, customProviders())
+
+    /**
+     * 存一条自定义通道（新建或改）。key 传 null = 不动原来的，空串 = 删掉。
+     *
+     * 存完立刻重建客户端：用户改完 key 却发现「下一句还是旧的那把」是最容易让人放弃的一步。
+     */
+    fun saveProvider(p: Provider, key: String? = null) {
+        val list = customProviders().toMutableList()
+        val i = list.indexOfFirst { it.id == p.id }
+        if (i >= 0) list[i] = p else list.add(p)
+        ProviderStore.save(settings, list)
+        if (key != null) ProviderStore.setKey(appContext, p.id, key)
+        reloadClient()
+    }
+
+    /**
+     * 删一条自定义通道：清单、key、以及「它不认思考深度」那条记录一起清。
+     *
+     * 漏掉 key 等于用户以为删了、密钥还躺在加密抽屉里；漏掉记录会让下一次
+     * 同名通道一上手就不带 reasoning_effort，看起来像「这个模型怪怪的」。
+     */
+    fun deleteProvider(providerId: String) {
+        val list = customProviders().filterNot { it.id == providerId }
+        ProviderStore.save(settings, list)
+        ProviderStore.forget(appContext, providerId)
+        val s = settings
+        if (s != null && s.effortRejectedFor.startsWith("$providerId/")) s.effortRejectedFor = ""
+        reloadClient()
+    }
+
+    /** 这条通道下的模型清单里第一个（新建通道后默认选它）。 */
+    fun firstModelOf(providerId: String): ResolvedModel? = optionsOf(providerId).firstOrNull()
+
+    /**
+     * 试发一条最小请求，验证某条通道能不能用。
+     *
+     * 和 [probeModel] 的区别：那条验的是「当前选择」，这条验的是「表单里正在填的这条」——
+     * 用户填完地址和 key，得在**保存之前**知道对不对。所以它临时造一个客户端，
+     * 不碰当前选择、不写设置、不进会话历史，失败也不影响任何东西。
+     */
+    fun testProvider(p: Provider, key: String?, onResult: (String) -> Unit) {
+        val model = p.models.firstOrNull()
+        if (model == null) {
+            onResult("先填一个模型 id（一行一个），再测连接")
+            return
+        }
+        if (!p.addressLooksValid()) {
+            onResult("地址要以 http:// 或 https:// 开头，比如 https://api.deepseek.com")
+            return
+        }
+        val k = key?.trim()?.takeIf { it.isNotEmpty() } ?: ProviderStore.key(appContext, p.id)
+        if (p.auth !is ProviderAuth.None && k.isNullOrEmpty()) {
+            onResult("这条通道要填 API Key，先填上再测")
+            return
+        }
+        val probe = CloudClient(
+            baseUrl = p.baseUrl,
+            model = model.id,
+            tokens = object : TokenSource {
+                override fun accessToken(): String? = k
+                override fun refresh(): Boolean = false
+            },
+            log = { line -> log("通道自检[${p.label}]：$line") },
+            contextTokens = model.contextTokens,
+            vision = model.vision,
+            path = p.path,
+            auth = p.auth,
+            providerLabel = p.label,
+            builtin = false,
+        )
+        worker.execute {
+            val report = try {
+                val msgs = JSONArray().put(
+                    JSONObject().put("role", "user").put("content", "只回复两个字：收到")
+                )
+                val turn = probe.stream(msgs, null)
+                val served = turn.model
+                buildString {
+                    append("连上了 ✓ ").append(p.label).append(" · ").append(model.display()).append('\n')
+                    append("服务端回传：").append(served ?: "（流里没带 model 字段）")
+                    turn.usage?.let {
+                        append('\n').append("本次用量：").append(it.optInt("total_tokens", 0)).append(" tokens")
+                    }
+                    if (served != null && served != model.id) {
+                        append('\n').append("注意：请求 ").append(model.id)
+                            .append("，实际 ").append(served).append("——对方把模型换掉了")
+                    }
+                }
+            } catch (e: Exception) {
+                "连不上：${e.message ?: e.javaClass.simpleName}"
+            }
+            log(report.replace('\n', ' '))
+            mainHandler.post { onResult(report) }
+        }
+    }
+
+    /**
+     * 拉某条通道的模型清单（`GET {base}{modelsPath}`）。
+     *
+     * 和 [testProvider] 一样是「保存之前的验证」：用表单里正在填的地址和 key，临时发一次请求，
+     * 不碰当前选择、不写设置、不进会话历史。
+     *
+     * key 只活在这一个函数里：不入任何字段、不进日志（日志出口还会再过一遍 [Vault.scrub]，
+     * 因为上游 401 时常常把请求头原样回显在响应体里）。
+     */
+    fun fetchProviderModels(p: Provider, key: String?, onResult: (ModelCatalog.Result) -> Unit) {
+        if (!p.addressLooksValid()) {
+            onResult(ModelCatalog.Result.Fail("地址要以 http:// 或 https:// 开头，比如 https://api.deepseek.com"))
+            return
+        }
+        val url = p.modelsUrl()
+        if (url == null) {
+            onResult(
+                ModelCatalog.Result.Fail(
+                    "按现在填的路径（${p.path}）推不出模型清单地址。路径填成 /v1/chat/completions 就能拉，" +
+                        "或者直接手填模型名。"
+                )
+            )
+            return
+        }
+        val k = key?.trim()?.takeIf { it.isNotEmpty() } ?: ProviderStore.key(appContext, p.id)
+        if (p.auth !is ProviderAuth.None && k.isNullOrEmpty()) {
+            onResult(ModelCatalog.Result.Fail("这条通道要填 API Key，先填上再拉。"))
+            return
+        }
+        worker.execute {
+            val res = try {
+                val conn = (java.net.URL(url).openConnection() as java.net.HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    // 和「测试连接」同一档：连不上 15 秒就该放弃，别让人盯着转圈干等
+                    connectTimeout = 15_000
+                    readTimeout = 120_000
+                    instanceFollowRedirects = false
+                    setRequestProperty("Accept", "application/json")
+                    when (val a = p.auth) {
+                        ProviderAuth.None -> Unit
+                        ProviderAuth.Bearer -> setRequestProperty("Authorization", "Bearer $k")
+                        is ProviderAuth.Header -> setRequestProperty(a.name, k ?: "")
+                    }
+                }
+                val code = conn.responseCode
+                // 4xx/5xx 的正文在 errorStream 上；inputStream 此时会直接抛。
+                // 不读它就只能报「HTTP 401」，而对方的正文里常常写清是 key 错了还是余额没了。
+                val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                val body = stream?.use { readCapped(it) } ?: ""
+                conn.disconnect()
+                ModelCatalog.parse(code, body)
+            } catch (e: Exception) {
+                ModelCatalog.Result.Fail("连不上 ${p.label}：${e.message ?: e.javaClass.simpleName}")
+            }
+            val line = when (res) {
+                is ModelCatalog.Result.Ok -> "拉取模型[${p.label}]：${res.models.size} 个"
+                is ModelCatalog.Result.Fail -> "拉取模型[${p.label}]失败：${res.message}"
+            }
+            log(line.replace('\n', ' '))
+            mainHandler.post { onResult(res) }
+        }
+    }
+
+    /** 读响应体，超过 [cap] 就截断——防一份被代理塞了整站目录的响应把内存吃掉。 */
+    private fun readCapped(input: java.io.InputStream, cap: Int = 512 * 1024): String {
+        val buf = java.io.ByteArrayOutputStream()
+        val chunk = ByteArray(8 * 1024)
+        while (buf.size() < cap) {
+            val n = input.read(chunk)
+            if (n < 0) break
+            buf.write(chunk, 0, minOf(n, cap - buf.size()))
+        }
+        return String(buf.toByteArray(), Charsets.UTF_8)
+    }
+
+    /**
+     * 按「通道 + 模型」造客户端。
+     *
+     * 换通道必须**重建**而不是只改 `model` 字段：地址、路径、凭证放哪个头、窗口大小，
+     * 全是构造时定死的。只改 model 会出现最糟的一种错——B 通道的 key 被发到 A 通道的地址上，
+     * 而且请求往往还成功（对方照收钱），从界面上看毫无异常。
+     */
+    private fun buildClient(m: ResolvedModel): CloudClient = CloudClient(
+        baseUrl = m.baseUrl,
+        model = m.modelId,
+        tokens = tokenSourceFor(m),
+        log = { line -> log(line) },
+        // 每轮现取：设置里改了档位，下一句话就该按新档发。
+        effort = { effortParam() },
+        onEffortRejected = { body ->
+            // 把「哪个模型不认」记下来，同一个模型之后就别再白打一次注定失败的请求。
+            // 服务端原话原样进日志——换模型要不要再试，全靠这句话判断。
+            log("思考深度参数被拒：$body")
+            // 记录用「通道/模型」的完整串：只记裸模型名的话，两个通道的同名模型会互相污染
+            settings?.effortRejectedFor = Providers.encode(m.providerId, m.modelId)
+            // 流水账也记一笔：这条能解释「低档那一轮为什么反而更慢」——
+            // 它其实是标准档，外加一次白跑的往返。
+            runCatching {
+                Transcript.append(appContext, ensureSessionId(), TranscriptText.effortReject(body))
+            }
+        },
+        contextTokens = m.contextTokens,
+        vision = m.vision,
+        path = m.path,
+        auth = m.auth,
+        providerLabel = m.providerLabel,
+        builtin = m.builtin,
+    )
+
+    /**
+     * 把「通道 + 模型」落到客户端上。
+     *
+     * 只在第一次（还没有客户端）建实例，之后全是 [CloudClient.configure] 原地改——
+     * 原因写在那个函数的注释里：老会话握着同一个引用，换实例会把它们留在旧通道上。
+     */
+    private fun applySelection(m: ResolvedModel) {
+        val c = client
+        if (c == null) this.client = buildClient(m) else c.configure(m, tokenSourceFor(m))
+    }
+
+    /** 凭证来源：内置通道用登录令牌（能刷新），自定义通道用加密抽屉里的静态 key。 */
+    private fun tokenSourceFor(m: ResolvedModel): TokenSource = object : TokenSource {
+        override fun accessToken(): String? =
+            if (m.builtin) Auth.accessToken() else ProviderStore.key(appContext, m.providerId)
+
+        override fun refresh(): Boolean {
+            // 自定义通道的 key 是静态密钥，没有「刷新」这回事：错了只能让用户改。
+            if (!m.builtin) return false
+            return try {
+                val creds = Auth.credentials() ?: return false
+                if (creds.refreshToken.isEmpty()) return false
+                Auth.refresh(creds.refreshToken)
+                log("令牌已刷新")
+                true
+            } catch (e: Exception) {
+                log("刷新令牌失败：${e.message}")
+                false
+            }
+        }
+    }
+
+    /**
+     * 切换模型 / 通道。
+     *
+     * 同一个通道内换模型只改字段（历史和工具定义都不用重发，跑到一半改也没关系）；
+     * 换通道要重建客户端，且**任务在跑时不允许**——正在跑的循环手里还握着旧客户端的引用，
+     * 中途换掉等于一半请求发到 A、一半发到 B，两边的账都对不上。
+     */
+    fun setModel(selection: String) {
+        val m = Providers.resolve(selection, customProviders())
+        val now = this.selection()
+        val sameProvider = now.providerId == m.providerId
+        if (!sameProvider && state == State.RUNNING) {
+            log("任务在跑，先别换通道（${m.providerLabel}）——等它结束再换")
+            return
+        }
+        settings?.model = m.key()
+        // 一律**原地改**这个客户端，绝不换实例：每个会话的 AgentLoop 都在构造时拿到了
+        // 这个对象的引用，换实例等于「界面切了、老会话还在往旧通道发」。
+        // 同通道换模型和换通道走同一条路——只改 model 字段的话，地址和 key 还是旧的。
+        applySelection(m)
+        log(
+            "模型已切换：${m.summary()}（${CompactionPolicy.describe(m.contextTokens, AgentLoop.COMPACT_AT_CHARS)}）"
+        )
+    }
+
+    /**
+     * 通道配置改了（key、地址、模型清单）：照当前选择重建客户端。
+     *
+     * 设置页保存后调一次。不重建的话，改完 key 下一次请求用的还是旧的那把——
+     * 用户会以为「改了不起作用」，然后在两个页面之间反复试。
+     */
+    fun reloadClient() {
+        val m = selection()
+        // 解析可能落回默认（当前通道被删了）：把存储值也纠正过来，别留一个指向空处的选择。
+        settings?.model = m.key()
+        applySelection(m)
+        log("通道已重载：${m.summary()}")
     }
 
     /** 上一轮服务端回传的模型名（不是我们请求的那个）。null 表示流里没带。 */
@@ -888,7 +1688,10 @@ object AgentHost {
     /** 当前模型是不是已经明确拒绝过思考深度参数（拒绝过就不再发，免得每轮白跑一次）。 */
     fun effortUnsupported(): Boolean {
         val s = settings ?: return false
-        return s.effortRejectedFor.isNotEmpty() && s.effortRejectedFor == modelId()
+        // 比较走 Providers：记录里可能是裸模型名（老版本）也可能是「通道/模型」，
+        // 直接字符串相等会把同一个模型判成不同，于是每轮白打一次注定失败的请求。
+        return s.effortRejectedFor.isNotEmpty() &&
+            Providers.sameSelection(s.effortRejectedFor, s.model, customProviders())
     }
 
     /**
@@ -898,7 +1701,11 @@ object AgentHost {
      */
     private fun effortParam(): String? {
         val s = settings ?: return null
-        if (s.effortRejectedFor.isNotEmpty() && s.effortRejectedFor == (client?.model ?: s.model)) return null
+        // 比的是「这条记录指向的还是不是当前这个模型」——记录里可能是裸名、可能是通道/模型，
+        // 也可能是另一个通道里的同名模型，字符串相等在这里一定会判错。
+        if (s.effortRejectedFor.isNotEmpty() &&
+            Providers.sameSelection(s.effortRejectedFor, s.model, customProviders())
+        ) return null
         return Think.effort(s.thinkLevel)
     }
 
@@ -975,14 +1782,17 @@ object AgentHost {
         worker.execute {
             val started = System.currentTimeMillis()
             val report = try {
+                // 网关那条路当前只代理 WorkBuddy 通道（见 LocalGateway 的说明），
+                // 所以这里固定用登录令牌 + 内置路径；模型名取当前选择的裸 id。
                 val gatewayClient = CloudClient(
-                    "http://127.0.0.1:$port",
-                    modelId,
-                    object : TokenSource {
+                    baseUrl = "http://127.0.0.1:$port",
+                    model = modelId,
+                    tokens = object : TokenSource {
                         override fun accessToken(): String? = Auth.accessToken()
                         override fun refresh(): Boolean = false
                     },
-                ) { log("网关自检：$it") }
+                    log = { log("网关自检：$it") },
+                )
                 val msgs = JSONArray().put(
                     JSONObject().put("role", "user").put("content", "只回复两个字：收到")
                 )
@@ -1068,7 +1878,10 @@ object AgentHost {
     }
 
     fun log(message: String) {
-        val line = "${timeFormat.format(Date())}  $message"
+        // 统一出口脱敏。key 泄漏最常见的路径不是存储，是**上游 400 时把请求头回显在
+        // 错误体里**，然后被原样打进日志——日志会落盘、会被用户复制出来发给人看。
+        // 放在这里而不是各个调用点，是因为调用点太多，漏一个就等于没有。
+        val line = "${timeFormat.format(Date())}  ${Vault.scrub(message)}"
         synchronized(logLock) {
             logLines.addLast(line)
             while (logLines.size > MAX_LOG_LINES) logLines.removeFirst()

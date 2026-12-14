@@ -2,6 +2,8 @@ package cn.wbphone.agent
 
 import java.io.File
 import java.util.zip.ZipFile
+import org.json.JSONArray
+import org.json.JSONObject
 
 /**
  * Office 二进制产物的文本提取：pptx → 每页标题+要点、docx → 段落、zip → 条目清单。
@@ -236,6 +238,293 @@ object OfficeText {
         for (r in rows.drop(1)) sb.append("| ").append(pad(r).joinToString(" | ")).append(" |\n")
         sb.append("\n")
         return sb.toString()
+    }
+
+    // ══ DOCX → 结构化块（docx_to_pdf 转换用） ══════════════════
+
+    /**
+     * docxToMarkdown 是给人读的 Markdown——把表格、图片位置这些信息丢一遍再捡回来
+     * 是走弯路。转换直接输出 pdf_write 同一套结构化块（h1/h2/h3/p/bullet/number/
+     * quote/code/table/image），PdfDoc 拿到就能画。
+     *
+     * 三块新增能力是 docxToMarkdown 没有的（转换的保真度承诺靠它们撑）：
+     *  - **run 级加粗/斜体**：`<w:rPr>` 里的 `<w:b>`/`<w:i>` 拆成 runs（docxToMarkdown
+     *    只拼纯文本，格式信息根本没读）；
+     *  - **有序/无序区分**：解析 word/numbering.xml 拿 numFmt（decimal → 有序），
+     *    docxToMarkdown 一律转 `- ` 无序；
+     *  - **表格网格 + 图片**：表格出 head+rows，图片按 document.xml.rels 对 r:embed
+     *    位置解包到 mediaDir（docxToMarkdown 不碰 media）。
+     */
+    class DocxConversion(val blocks: JSONArray, val skipped: List<String>)
+
+    /** 转换时最多收多少张图——防病态文件把工作台塞满。 */
+    private const val DOCX_MAX_IMAGES = 200
+
+    /**
+     * docx → 结构化块。失败（不是 zip / 没有 document.xml / 空文档）返回 null。
+     * [mediaDir] 图片解包目标目录；null 表示只转文本（图片进 skipped）。
+     * [mediaPrefix] 块里 image.path 的前缀（工作台相对路径），如 ".docx_media_tmp/报告"。
+     */
+    fun docxToBlocks(f: File, mediaDir: File?, mediaPrefix: String): DocxConversion? = try {
+        ZipFile(f).use { z ->
+            val entry = z.getEntry("word/document.xml") ?: return null
+            val xml = z.getInputStream(entry).readBytes().toString(Charsets.UTF_8)
+
+            // rels：rId → media 相对路径（word/media/image1.png 这类）
+            val rels = HashMap<String, String>()
+            z.getEntry("word/_rels/document.xml.rels")?.let { re ->
+                val rx = z.getInputStream(re).readBytes().toString(Charsets.UTF_8)
+                for (m in Regex("<Relationship\\s[^>]*?/?>", RegexOption.DOT_MATCHES_ALL).findAll(rx)) {
+                    val id = attr(m.value, "Id")
+                    val tgt = attr(m.value, "Target")
+                    if (id.isNotEmpty() && tgt.isNotEmpty()) rels[id] = tgt
+                }
+            }
+            // numbering.xml：numId → (ilvl → numFmt)。没有这个部件的文档全是无序/无列表
+            val numFmt = numberingFormats(z)
+
+            val blocks = JSONArray()
+            val skipped = ArrayList<String>()
+            var imgCount = 0
+
+            // 有序列表计数：同一 numId:ilvl 连续出现才连续编号；标题/表格/代码打断就清零
+            // （Word 本身被打断也常继续编号，但按文档语义「新起一节重编号」更接近直觉）
+            val counters = HashMap<String, Int>()
+
+            var i = 0
+            while (i < xml.length) {
+                val pOpen = nextOpen(xml, i, "w:p")
+                val tOpen = nextOpen(xml, i, "w:tbl")
+                if (pOpen < 0 && tOpen < 0) break
+                if (tOpen >= 0 && (pOpen < 0 || tOpen < pOpen)) {
+                    val tClose = xml.indexOf("</w:tbl>", tOpen)
+                    if (tClose < 0) break
+                    counters.clear()
+                    val grid = docxTableGrid(xml.substring(tOpen, tClose + "</w:tbl>".length))
+                    if (grid.size >= 2) {
+                        // 第一行当表头：Word 表格绝大多数首行就是表头，和三线表口径一致
+                        val head = JSONArray()
+                        for (c in grid[0]) head.put(c)
+                        val rows = JSONArray()
+                        for (r in grid.drop(1)) {
+                            val ra = JSONArray()
+                            for (c in r) ra.put(c)
+                            rows.put(ra)
+                        }
+                        blocks.put(JSONObject().put("type", "table").put("head", head).put("rows", rows))
+                    } else if (grid.size == 1) {
+                        // 单行表没有「表」的必要——和 docxToMarkdown 同一个口径，转一行文本
+                        val t = grid[0].filter { it.isNotEmpty() }.joinToString(" · ")
+                        if (t.isNotEmpty()) blocks.put(JSONObject().put("type", "p").put("text", t))
+                    }
+                    i = tClose + "</w:tbl>".length
+                } else {
+                    val pClose = xml.indexOf("</w:p>", pOpen)
+                    if (pClose < 0) break
+                    val block = xml.substring(pOpen, pClose + "</w:p>".length)
+
+                    // 段落里内嵌的图片（w:drawing → a:blip r:embed）。浮动的锚定图也走这条
+                    // 路径——位置近似到所在段落，重排版不需要像素级还原
+                    for (bm in Regex("r:embed=\"([^\"]+)\"").findAll(block)) {
+                        val target = rels[bm.groupValues[1]]
+                        if (target == null) {
+                            // rels 里对不上的引用（手工改过的文档常见）也要明说，不能静默丢
+                            skipped.add(bm.groupValues[1])
+                            continue
+                        }
+                        val name = target.substringAfterLast('/').substringBefore('?')
+                        val mediaEntry = z.getEntry(
+                            if (target.startsWith("/")) target.removePrefix("/") else "word/$target"
+                        )
+                        if (mediaEntry == null || imgCount >= DOCX_MAX_IMAGES) {
+                            skipped.add(name)
+                            continue
+                        }
+                        if (mediaDir != null) {
+                            mediaDir.mkdirs()
+                            val outImg = File(mediaDir, name)
+                            z.getInputStream(mediaEntry).use { input ->
+                                outImg.outputStream().use { input.copyTo(it) }
+                            }
+                            imgCount++
+                            blocks.put(
+                                JSONObject().put("type", "image")
+                                    .put("path", "$mediaPrefix/$name")
+                            )
+                        } else {
+                            skipped.add(name)
+                        }
+                    }
+
+                    // 文本部分
+                    if (isCodePara(block)) {
+                        counters.clear()
+                        val code = paraLines(block).joinToString("\n")
+                        if (code.isNotBlank())
+                            blocks.put(JSONObject().put("type", "code").put("text", code))
+                    } else {
+                        val text = Regex("<w:t[ >].*?</w:t>", RegexOption.DOT_MATCHES_ALL)
+                            .findAll(block)
+                            .map { it.value.substringAfter('>').substringBeforeLast('<') }
+                            .joinToString("")
+                            .let { xmlUnescape(it) }
+                            .trim()
+                        if (text.isNotEmpty()) {
+                            val pPr = Regex("<w:pPr>.*?</w:pPr>", RegexOption.DOT_MATCHES_ALL)
+                                .find(block)?.value ?: ""
+                            val style = Regex("w:pStyle w:val=\"([^\"]*)\"")
+                                .find(pPr)?.groupValues?.get(1) ?: ""
+                            when {
+                                // 内置标题样式（和 docxToMarkdown 同一套三级判断）
+                                style.matches(Regex("(Heading|标题)\\d?", RegexOption.IGNORE_CASE)) ||
+                                    style.equals("Title", ignoreCase = true) -> {
+                                    counters.clear()
+                                    val lvl = style.filter { it.isDigit() }.toIntOrNull()
+                                        ?.coerceIn(1, 3) ?: 1
+                                    blocks.put(
+                                        JSONObject().put("type", "h$lvl").put("text", text)
+                                    )
+                                }
+                                // 居中的短行是封面的标题/副标题
+                                pPr.contains("w:jc w:val=\"center\"") && text.length <= 40 -> {
+                                    counters.clear()
+                                    blocks.put(JSONObject().put("type", "h2").put("text", text))
+                                }
+                                // 列表段落：查 numbering.xml 区分有序/无序
+                                pPr.contains("<w:numPr") -> {
+                                    val numId = Regex("w:numId w:val=\"(\\d+)\"")
+                                        .find(pPr)?.groupValues?.get(1) ?: ""
+                                    val ilvl = Regex("w:ilvl w:val=\"(\\d+)\"")
+                                        .find(pPr)?.groupValues?.get(1) ?: "0"
+                                    val fmt = numFmt[numId]?.get(ilvl) ?: "bullet"
+                                    if (fmt != "bullet" && fmt != "none") {
+                                        val key = "$numId:$ilvl"
+                                        val n = (counters[key] ?: 0) + 1
+                                        counters[key] = n
+                                        blocks.put(
+                                            JSONObject().put("type", "number")
+                                                .put("num", n).put("text", text)
+                                        )
+                                    } else {
+                                        blocks.put(
+                                            JSONObject().put("type", "bullet").put("text", text)
+                                        )
+                                    }
+                                }
+                                // 没有样式信息的旧文档：编号行当小标题
+                                text.length <= 30 &&
+                                    Regex("^[（(]?[一二三四五六七八九十0-9]+[）)、.:：]")
+                                        .containsMatchIn(text) -> {
+                                    counters.clear()
+                                    blocks.put(JSONObject().put("type", "h2").put("text", text))
+                                }
+                                // 普通正文：带 run 级格式就给 runs（PdfDoc 用 SpannableString 渲染）
+                                else -> {
+                                    val runs = docRuns(block)
+                                    if (runs.any { it.bold || it.italic }) {
+                                        val ra = JSONArray()
+                                        for (r in runs) ra.put(
+                                            JSONObject().put("text", r.text)
+                                                .put("bold", r.bold).put("italic", r.italic)
+                                        )
+                                        blocks.put(
+                                            JSONObject().put("type", "p")
+                                                .put("text", text).put("runs", ra)
+                                        )
+                                    } else {
+                                        blocks.put(JSONObject().put("type", "p").put("text", text))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    i = pClose + "</w:p>".length
+                }
+            }
+            if (blocks.length() == 0) return null
+            DocxConversion(blocks, skipped)
+        }
+    } catch (e: Exception) {
+        null
+    }
+
+    /**
+     * word/numbering.xml → numId → (ilvl → numFmt)。numFmt 是 decimal/lowerRoman/
+     * chineseCounting 这类就是有序列表，bullet/none 是无序。解析不到的 numId 当无序
+     * 处理（宁可退成圆点，也不给整段编错号）。
+     */
+    private fun numberingFormats(z: ZipFile): Map<String, Map<String, String>> {
+        val e = z.getEntry("word/numbering.xml") ?: return emptyMap()
+        val xml = z.getInputStream(e).readBytes().toString(Charsets.UTF_8)
+        val abstractFmt = HashMap<String, MutableMap<String, String>>()
+        for (m in Regex("<w:abstractNum[ >].*?</w:abstractNum>", RegexOption.DOT_MATCHES_ALL)
+            .findAll(xml)) {
+            val id = attr(m.value, "w:abstractNumId")
+            if (id.isEmpty()) continue
+            val lvls = HashMap<String, String>()
+            for (lm in Regex("<w:lvl[ >].*?</w:lvl>", RegexOption.DOT_MATCHES_ALL)
+                .findAll(m.value)) {
+                val ilvl = attr(lm.value, "w:ilvl")
+                val fmt = Regex("w:numFmt w:val=\"([^\"]*)\"")
+                    .find(lm.value)?.groupValues?.get(1) ?: "bullet"
+                if (ilvl.isNotEmpty()) lvls[ilvl] = fmt
+            }
+            abstractFmt[id] = lvls
+        }
+        val out = HashMap<String, Map<String, String>>()
+        for (m in Regex("<w:num[ >].*?</w:num>", RegexOption.DOT_MATCHES_ALL).findAll(xml)) {
+            val numId = attr(m.value, "w:numId")
+            val abs = Regex("w:abstractNumId w:val=\"([^\"]*)\"")
+                .find(m.value)?.groupValues?.get(1) ?: continue
+            val fmt = abstractFmt[abs] ?: continue
+            if (numId.isNotEmpty()) out[numId] = fmt
+        }
+        return out
+    }
+
+    /** run 级格式解析：一个 w:p 块里的带字 run → 文本 + 加粗 + 斜体。 */
+    private class RunV(val text: String, val bold: Boolean, val italic: Boolean)
+
+    /** `<w:b/>` 算开、`<w:b w:val="0"/>` 算关；w:bCs（中文复杂文种加粗）也算加粗。 */
+    private fun flagOn(rPr: String, tag: String): Boolean {
+        val m = Regex("<$tag([ ][^>]*)?/>").find(rPr) ?: return false
+        val v = attr("<x ${m.groupValues[1]} >", "w:val")
+        return v.isEmpty() || v == "1" || v.equals("true", ignoreCase = true)
+    }
+
+    private fun docRuns(block: String): List<RunV> {
+        val out = ArrayList<RunV>()
+        for (m in Regex("<w:r[ >].*?</w:r>", RegexOption.DOT_MATCHES_ALL).findAll(block)) {
+            val r = m.value
+            val text = Regex("<w:t[ >].*?</w:t>", RegexOption.DOT_MATCHES_ALL).findAll(r)
+                .map { it.value.substringAfter('>').substringBeforeLast('<') }
+                .joinToString("")
+            if (text.isEmpty()) continue
+            val rPr = Regex("<w:rPr>.*?</w:rPr>", RegexOption.DOT_MATCHES_ALL)
+                .find(r)?.value ?: ""
+            val bold = flagOn(rPr, "w:b") || flagOn(rPr, "w:bCs")
+            val italic = flagOn(rPr, "w:i") || flagOn(rPr, "w:iCs")
+            out.add(RunV(xmlUnescape(text), bold, italic))
+        }
+        return out
+    }
+
+    /** 一个 w:tbl 块 → 行×列网格（转换用，不吃 Markdown 竖线的亏）。 */
+    private fun docxTableGrid(tbl: String): List<List<String>> {
+        val rows = ArrayList<List<String>>()
+        for (tr in Regex("<w:tr[ >].*?</w:tr>", RegexOption.DOT_MATCHES_ALL).findAll(tbl)) {
+            val cells = ArrayList<String>()
+            for (tc in Regex("<w:tc[ >].*?</w:tc>", RegexOption.DOT_MATCHES_ALL).findAll(tr.value)) {
+                val text = Regex("<w:t[ >].*?</w:t>", RegexOption.DOT_MATCHES_ALL)
+                    .findAll(tc.value)
+                    .map { it.value.substringAfter('>').substringBeforeLast('<') }
+                    .joinToString("")
+                    .let { xmlUnescape(it).replace("\n", " ").trim() }
+                cells.add(text)
+            }
+            if (cells.isNotEmpty()) rows.add(cells)
+        }
+        return rows
     }
 
     // ══ XLSX ═══════════════════════════════════════════════

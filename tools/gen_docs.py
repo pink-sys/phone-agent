@@ -35,7 +35,12 @@ def die(msg):
 
 def parse_registry():
     src = open(REGISTRY, encoding="utf-8").read()
-    rows = re.findall(r'Option\("([^"]+)",\s*"([^"]+)",\s*"([^"]*)",\s*"([^"]*)"\)', src)
+    # 允许多行写法与额外命名参数（contextTokens = …）。这行正则一旦对不上，
+    # 生成出来的表会**静默少几行**——之前就是多行的那几个 1M 上下文模型集体消失，
+    # 而脚本只会说「13 个模型」，看起来像一次正常的更新。
+    rows = re.findall(
+        r'Option\(\s*"([^"]+)",\s*"([^"]+)",\s*"([^"]*)",\s*"([^"]*)"[^)]*\)',
+        src, re.S)
     if not rows:
         die("没从 ModelRegistry.kt 里解析出任何 Option(...)，正则和源码对不上了？")
     m = re.search(r'const val DEFAULT_ID = "([^"]+)"', src)
@@ -51,7 +56,8 @@ def render(rows, default_id):
     ]
     for mid, label, credit, note in rows:
         name = label + ("（默认）" if mid == default_id else "")
-        shown = "免费" if credit == "x0.00" else (credit or "—")
+        # x0.00 不再翻成「免费」：活动价会变，文档里写死「免费」就等于写死一个过期承诺
+        shown = credit or "—"
         out.append("| %s | `%s` | %s | %s |" % (name, mid, shown, note))
     out.append("")
     out.append("> 本表由 `tools/gen_docs.py` 从 `ModelRegistry.kt` 生成，别手改；")

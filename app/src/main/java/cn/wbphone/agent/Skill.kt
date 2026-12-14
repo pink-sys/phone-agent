@@ -1,5 +1,6 @@
 package cn.wbphone.agent
 
+import org.json.JSONObject
 import java.io.File
 
 /**
@@ -15,8 +16,20 @@ import java.io.File
  *  3. 没命中就不加载，跟没有这个功能一样。
  *
  * 为什么是 Markdown 文件而不是代码：用户能在工作台里直接打开、改、删。技能的质量
- * 就是文字的质量，不该锁在 APK 里。内置的 5 个只是首次的种子，改了就按用户的来，
+ * 就是文字的质量，不该锁在 APK 里。内置的 9 个只是首次的种子，改了就按用户的来，
  * 删了也不会自己长回来。
+ *
+ * 两种形态（平铺旧格式继续有效，向后兼容）：
+ *
+ *     skills/weekly-report.md        ← 纯文字技能：只教「怎么做」
+ *     skills/stock/SKILL.md          ← 技能包：文字 + 工具
+ *     skills/stock/tools.json        ← 工具声明（名字、参数、跑哪个脚本）+ 权限声明
+ *     skills/stock/quote.py          ← 脚本，跑在 python_run 的 proot 环境里
+ *
+ * 技能包让技能从「教模型怎么做」升级到「给模型新工具」：加载时把 tools.json 里的
+ * 工具注册进当轮工具表，调用时把 JSON 参数原样交给包内脚本。能跑代码就得先交底——
+ * tools.json 必须写 permissions（读哪些目录、连哪些域名、能不能调 shell），
+ * 没声明的包装不上（skill_load 拒绝并说清缺什么）。
  */
 object Skill {
 
@@ -29,8 +42,14 @@ object Skill {
     /** 索引里每条描述的长度上限。索引是每轮都发的，得抠。 */
     const val MAX_INDEX_DESC = 46
 
+    /** 一个技能包最多带几个工具。再多就不是「一门手艺」而是一个平台了。 */
+    const val MAX_TOOLS_PER_SKILL = 6
+
+    /** 所有已加载技能加起来最多注册几个工具（工具表每轮都发，得有闸）。 */
+    const val MAX_LOADED_TOOLS = 8
+
     /** 内置技能总数，测试里断言用。 */
-    const val BUILTIN_COUNT = 9
+    const val BUILTIN_COUNT = 8
 
     /**
      * 种子版本。新增内置技能、或**修改了 [NEW_SEEDS] 里技能的正文**时 +1。
@@ -41,7 +60,13 @@ object Skill {
      * （真机实录：doc-format 补了「用工具别手搓/封面克制」，不改种子版本，
      * 老用户永远读到旧规则）；用户删掉的旧技能仍然不会复活，自建技能永不动。
      */
-    const val SEED_VERSION = 7
+    const val SEED_VERSION = 10
+
+    /**
+     * 这一版从内置里删掉的技能：升级播种时顺手把工作台上的种子文件删掉。
+     * 只删我们自己种的那份（名字固定），用户自建的技能不在名单里，永不动。
+     */
+    private val REMOVED_SEEDS = setOf("slide-outline")
 
     /**
      * 内容受管的内置技能名单：升级播种时**直接覆盖**手机上的旧文件。
@@ -53,6 +78,8 @@ object Skill {
     /**
      * 一个技能。`body` 只在 [load] 时读，[scan] 只解析头部——
      * 索引只需要那几行，没必要把 5 个文件全文读进内存。
+     *
+     * [dir] 非空表示这是目录包形态；[tools] 是包带的工具；[perms] 是权限声明。
      */
     data class Item(
         val name: String,
@@ -60,8 +87,51 @@ object Skill {
         val desc: String,
         val whenToUse: String,
         val file: File,
+        val dir: File? = null,
+        val tools: List<SkillTool> = emptyList(),
+        val perms: Perms = Perms(),
     ) {
         val bytes: Long get() = file.length()
+
+        /** 带工具但没声明权限：按规矩装不上。索引里标出来，别让模型白试。 */
+        val blocked: Boolean get() = tools.isNotEmpty() && !perms.declared
+    }
+
+    /**
+     * 技能包带的一个工具。
+     *
+     * [params] 是 OpenAI function calling 的 parameters 原样 JSON（对象）；
+     * 没写就给一个空对象（无参工具）。脚本路径相对包目录，调用时先 canonical 校验。
+     */
+    data class SkillTool(
+        val name: String,
+        val desc: String,
+        val script: String,
+        val paramsJson: String,
+        val timeoutSec: Int = 60,
+    )
+
+    /**
+     * 权限声明（tools.json 的 permissions 段）。
+     *
+     * [declared] 是个专门的位：tools.json 里有没有 `permissions` 这一段。
+     * 空段（`{}` 或全默认值）也算声明过——「我什么都不需要」本身就是一句交代。
+     */
+    data class Perms(
+        val declared: Boolean = false,
+        val read: List<String> = emptyList(),
+        val net: List<String> = emptyList(),
+        val shell: Boolean = false,
+    ) {
+        /** 给人看的一句话。装的时候弹卡、skill_load 回话都用它。 */
+        fun human(): String {
+            if (!declared) return "未声明的权限（缺 permissions 段）"
+            val bits = ArrayList<String>()
+            bits.add(if (read.isEmpty()) "只读自己的目录" else "读：" + read.joinToString("、"))
+            bits.add(if (net.isEmpty()) "不联网" else "联网：" + net.joinToString("、"))
+            bits.add(if (shell) "可调 shell" else "不调 shell")
+            return bits.joinToString("；")
+        }
     }
 
     private fun dir(root: File) = File(root, DIR)
@@ -77,15 +147,94 @@ object Skill {
     }
 
     /**
-     * 扫一遍技能目录。按文件名排序（稳定，索引顺序不会每次变）。
+     * 扫一遍技能目录。按名字排序（稳定，索引顺序不会每次变）。
      * 坏文件、空文件直接跳过——一个读不出来的技能不该拖累整份索引。
+     *
+     * 两种形态一起扫：平铺的 `.md` 和带 `SKILL.md` 的子目录。同名时平铺的优先
+     * （老用户的文件永远压过后来拷进来的目录，不悄悄换掉他的东西）。
      */
     fun scan(root: File): List<Item> {
         val d = dir(root)
         if (!d.isDirectory) return emptyList()
-        val files = d.listFiles { f -> f.isFile && f.name.endsWith(".md", ignoreCase = true) }
-            ?: return emptyList()
-        return files.sortedBy { it.name }.mapNotNull { parse(it) }
+        val kids = d.listFiles() ?: return emptyList()
+        val flat = kids.filter { it.isFile && it.name.endsWith(".md", ignoreCase = true) }
+            .sortedBy { it.name }
+            .mapNotNull { parse(it) }
+        val packages = kids.filter { it.isDirectory && !it.name.startsWith(".") }
+            .sortedBy { it.name }
+            .mapNotNull { parsePackage(it) }
+        val seen = HashSet<String>()
+        val out = ArrayList<Item>()
+        for (it in flat + packages) {
+            if (!seen.add(it.name)) continue
+            out.add(it)
+        }
+        return out.sortedBy { it.name }
+    }
+
+    /**
+     * 解析一个目录包。没有 SKILL.md 的目录跳过（可能是用户放的素材文件夹）。
+     *
+     * tools.json 允许不存在（纯文字的目录包）；存在但读不懂就当没工具——
+     * 一个坏声明不该让整份技能失效，正文还能照常用。
+     */
+    private fun parsePackage(pkg: File): Item? {
+        val md = File(pkg, "SKILL.md")
+        if (!md.isFile) return null
+        val base = parse(md) ?: return null
+        // 包名以目录名为准：用户把包拷进来可能没改 frontmatter，目录名才是他认得的
+        val name = safeName(pkg.name)
+        val (tools, perms) = parseTools(pkg)
+        return base.copy(name = name, dir = pkg, tools = tools, perms = perms)
+    }
+
+    /**
+     * 读 tools.json。
+     *
+     * 校验口径：工具名只留 [a-z0-9_-]（工具名会进 API，中文和空格会出事）；
+     * 脚本必须以 .py 结尾且不许带路径分隔——脚本只能在自己包目录里，这是
+     * 「读不到工作台以外」的第一道闸（第二道在 Workbench 执行时 canonical 校验）。
+     * 坏条目跳过，不抛异常：一个写错的工具不该让整个技能装不上。
+     */
+    private fun parseTools(pkg: File): Pair<List<SkillTool>, Perms> {
+        val f = File(pkg, "tools.json")
+        if (!f.isFile) return emptyList<SkillTool>() to Perms()
+        val root = runCatching { JSONObject(f.readText(Charsets.UTF_8)) }.getOrNull()
+            ?: return emptyList<SkillTool>() to Perms()
+        val permsObj = root.optJSONObject("permissions")
+        val perms = if (permsObj == null) Perms() else Perms(
+            declared = true,
+            read = strList(permsObj.optJSONArray("read")),
+            net = strList(permsObj.optJSONArray("net")),
+            shell = permsObj.optBoolean("shell", false),
+        )
+        val arr = root.optJSONArray("tools") ?: return emptyList<SkillTool>() to perms
+        val out = ArrayList<SkillTool>()
+        for (i in 0 until arr.length()) {
+            if (out.size >= MAX_TOOLS_PER_SKILL) break
+            val o = arr.optJSONObject(i) ?: continue
+            val rawName = o.optString("name", "").trim().lowercase()
+                .replace(Regex("[^a-z0-9_-]"), "_").trim('_').take(32)
+            if (rawName.isEmpty()) continue
+            val script = o.optString("script", "").trim()
+            if (!script.endsWith(".py", ignoreCase = true)) continue
+            if (script.contains('/') || script.contains('\\')) continue
+            val desc = o.optString("desc", "").trim().take(200)
+            val params = o.optJSONObject("parameters")?.toString() ?: "{\"type\":\"object\",\"properties\":{}}"
+            val timeout = o.optInt("timeout_sec", 60).coerceIn(10, 300)
+            out.add(SkillTool(rawName, desc.ifEmpty { rawName }, script, params, timeout))
+        }
+        return out to perms
+    }
+
+    private fun strList(arr: org.json.JSONArray?): List<String> {
+        if (arr == null) return emptyList()
+        val out = ArrayList<String>()
+        for (i in 0 until arr.length()) {
+            val v = arr.optString(i, "").trim()
+            if (v.isNotEmpty()) out.add(v.take(64))
+        }
+        return out
     }
 
     private fun parse(file: File): Item? {
@@ -165,14 +314,17 @@ object Skill {
         val items = scan(root).filter { it.name !in disabled }
         if (items.isEmpty()) return ""
         val sb = StringBuilder()
+        // 引导语（命中才加载/别重复加载/工具技能直接用）不再写在这里——
+        // SYSTEM 里已有同一条规则，索引每轮都重算，重复一句就每轮多烧一句
         sb.append("## 技能包（命中才加载）\n\n")
-        sb.append("有些任务有更靠谱的现成做法，写在技能里。下面是清单，每条只说「叫什么、干什么、什么时候用」。\n")
-        sb.append("判断用户这次的事命中某一条，就先 skill_load(name) 把具体步骤取来，再按它做；")
-        sb.append("没命中就别加载，正常做。同一轮里已经加载过的技能不要重复加载。\n\n")
         for (it in items) {
             sb.append("- ").append(it.name).append(" — ").append(it.title)
             if (it.desc.isNotEmpty()) sb.append("：").append(it.desc)
             if (it.whenToUse.isNotEmpty()) sb.append("｜用于：").append(it.whenToUse)
+            if (it.tools.isNotEmpty()) {
+                sb.append("｜工具：").append(it.tools.joinToString("、") { t -> t.name })
+                if (it.blocked) sb.append("（未声明权限，加载会被拒）")
+            }
             sb.append('\n')
         }
         return sb.toString().trimEnd()
@@ -183,7 +335,7 @@ object Skill {
      *
      * 「用户删掉的技能下次启动又长回来」是最招人烦的一类设计——尊重删除。
      * 所以标记里存的是**版本号**而不是「种过了」：
-     *  - 首装（没有标记）：九个全种；
+     *  - 首装（没有标记）：内置技能全种；
      *  - 升级（标记 < [SEED_VERSION]）：补缺 + 覆盖 [NEW_SEEDS] 受管技能的旧内容，
      *    删掉的旧技能不复活、用户自建的永不动；
      *  - 版本已是最新：什么都不做。
@@ -197,6 +349,10 @@ object Skill {
         } else 0
         if (seeded >= SEED_VERSION) return 0
         runCatching { d.mkdirs() }
+        // 上一版还有、这一版删掉的技能：种子文件跟着下架，不然索引里阴魂不散
+        for (name in REMOVED_SEEDS) {
+            runCatching { File(d, "$name.md").delete() }
+        }
         var written = 0
         for ((name, text) in BUILTIN) {
             if (seeded > 0 && name !in NEW_SEEDS) continue
@@ -354,54 +510,6 @@ object Skill {
             让他能一眼看出你动了哪里。
         """.trimIndent(),
 
-        "slide-outline" to """
-            ---
-            name: slide-outline
-            title: 汇报 PPT
-            desc: 先把汇报的骨架和每页一句话定下来，再生成演示文稿
-            when: 做PPT/演示文稿/汇报材料/答辩/宣讲/分享会
-            ---
-            # 汇报 PPT
-
-            大多数 PPT 难看，不是设计问题，是**每页想说的东西太多**。所以先定骨架，再谈版式。
-
-            ## 定三件事
-
-            1. **场合与时长的关系**：一页约 1～1.5 分钟。10 分钟 = 8～12 页，别超。
-            2. **听众要带走什么**：一句话。所有页都为这一句服务，不为它服务的删掉。
-            3. **有没有必须出现的硬内容**：数据、结论、目录要求、评分点。
-
-            ## 骨架（按场合选一个）
-
-            - **汇报/答辩**：封面 → 背景与问题 → 做了什么（方法/过程）→ 结果（数据）→ 结论与不足 → 下一步
-            - **方案/提案**：封面 → 现状痛点 → 方案 → 为什么是这个方案（对比）→ 落地计划 → 收益
-            - **分享/科普**：封面 → 一个反直觉的问题 → 三个要点（各一页）→ 例子 → 回到开头那句话
-
-            ## 每页的写法
-
-            一页一个论点，标题就是那个论点：
-
-            - 差：「项目进展」
-            - 好：「清洗后数据可用率从 88% 提升到 98%」
-
-            要点 3～5 条，每条不超过 20 字，是**证据**不是**目录词**。
-            讲稿放心里或备注里，不要塞进正文——正文一多，讲课的人就开始念屏。
-
-            ## 生成
-
-            用 pptx_write：第 1 页是封面（title 是主标题，bullets 给副标题行、汇报人、日期），
-            其余页 {title, bullets[]}。版式固定为雾蓝主题，别承诺做不出来的效果。
-
-            生成前把大纲用文字列一遍给用户看（每页一行标题），确认后再写文件——
-            改大纲比改 PPT 便宜得多。
-
-            ## 常见坑
-
-            - 把讲稿当要点贴上去 → 用户念也不是、不念也不是。
-            - 每页都有小标题一模一样的「背景/现状/分析」→ 读者抓不到论点。
-            - 最后一页写「谢谢」→ 换成「结论 + 联系方式」或「下一步请谁做什么」。
-        """.trimIndent(),
-
         "message-draft" to """
             ---
             name: message-draft
@@ -459,6 +567,14 @@ object Skill {
             2. **多长**：一页纸的说明和十页的方案，写法完全不同。用户没说就按「一屏能读完」写。
             3. **要不要能改**：对方要补充修改给 docx_write；只发出去看给 pdf_write；自己留着用 fs_write 存 md。
 
+            ## 现成的 Word 转 PDF：docx_to_pdf
+
+            - 用户拿一个**现成的 .docx** 要 PDF，用 docx_to_pdf（一句话、零参数负担）。
+              它是重排版转换——内容完整、结构保留、版式简化；字体/页眉页脚/目录会按
+              PDF 引擎重排，**转正式文件前先说明这个口径**，用户要求像素级还原就直说
+              做不到、建议用 WPS 导出。
+            - 从零写文档不走它：要交付 Word 用 docx_write，要 PDF 用 pdf_write。
+
             ## 生成：用工具，别手搓
 
             - docx / pdf 一律走 docx_write / pdf_write。版式（A4、黑字、标题大纲、三线表）
@@ -485,6 +601,17 @@ object Skill {
               用 p 块给 indent:false 顶格写（黑字，与「摘要」左边对齐）；
               数字编号从正文第一章才开始（摘要之后的第一部分才是「一、××」）。
 
+            ## docx_write 块与样式速查
+
+            - 块类型（type 必填）：h1/h2/h3（标题，带大纲级别）、p（正文，默认首行缩进两字）、
+              bullet（列表）、quote（引用）、hr（全宽分隔线）、pagebreak（换页）、spacer（空行）、
+              code（源码整段等宽）、table（head+rows+caption 三线表）、subtitle（居中小字）、
+              image（工作台图片 + 图注）。
+            - 块级样式字段：font（宋体/黑体/楷体/仿宋）、ascii（西文，论文常用 Times New Roman）、
+              size（三号/小四 或磅值）、bold、align（left/center/right/both）、
+              indent:false（顶格不缩进，「关键词：」行用）、line（行距倍数，缺省 1.5）。
+              大标题样式用 title_style，字段同款。
+
             ## 结构
 
             - **结论先行**。第一段就写结果或建议，后面才是过程。不要「随着……的发展」起手。
@@ -501,6 +628,13 @@ object Skill {
             - 数字统一口径：同一份文档里「万元 / 元」「本月 / 近 30 天」只能有一种说法。
             - 引用别人的数据要给来源和时间；没有来源的数字宁可删掉。
 
+            ## 长文档分段写
+
+            一次工具调用的参数太长，模型会把 JSON 写断——长文档先列大纲，再按章节写。
+            docx_write 一次只写一个文件：内容超过 5,000 字就拆成 `xxx-1.docx`、
+            `xxx-2.docx` 分批写，交付时说明分了几份；用户明确要单文件时压缩每节篇幅，
+            别把整本书塞进一次调用。表格和代码段各占一次调用的预算，别跟长正文挤在一起。
+
             ## 交付前自检
 
             1. 只读第一段：能不能明白结论？
@@ -515,13 +649,25 @@ object Skill {
             ---
             name: slides
             title: 幻灯片
-            desc: 做 pptx：一页一个结论，标题写成句子，删掉一半的字
-            when: 做 PPT/幻灯片/汇报材料/答辩/路演，要出 .pptx 文件
+            desc: 做 pptx：先出大纲给用户确认，再生成；一页一个结论，标题写成句子
+            when: 做 PPT/幻灯片/汇报材料/答辩/路演/演示文稿/宣讲/分享会，要出 .pptx 文件
             ---
             # 幻灯片
 
             幻灯片是讲的时候用的提词板，不是给人读的文档。判断标准只有一条：
             观众抬头看一眼，能不能立刻抓到这页要说的事。
+
+            ## 先定骨架（动手前做）
+
+            先定三件事：场合与时长（一页约 1.5 分钟，10 分钟做 6～8 页，别超）；
+            听众要带走的一句话（所有页都为它服务）；必须出现的硬内容（数据、结论、评分点）。
+            按场合选骨架：
+
+            - **汇报/答辩**：封面 → 背景与问题 → 做了什么（方法/过程）→ 结果（数据）→ 结论与不足 → 下一步
+            - **方案/提案**：封面 → 现状痛点 → 方案 → 为什么是它（对比）→ 落地计划 → 收益
+            - **分享/科普**：封面 → 一个反直觉的问题 → 三个要点（各一页）→ 例子 → 回到开头那句话
+
+            **大纲先给用户看**（每页一行标题），确认后再写文件——改大纲比改 PPT 便宜得多。
 
             ## 页面
 
@@ -529,7 +675,6 @@ object Skill {
               - 差：「项目进展」
               - 好：「三周完成迁移，故障率降了 40%」
             - 每页要点不超过 5 条，每条不超过 20 字。工具允许 12 条，那是上限不是目标——超过 5 条就该拆页。
-            - 页数按时间算：一页约 1.5 分钟。10 分钟的汇报做 6～8 页，不要 20 页。
             - 结构固定三段：封面（讲什么、给谁、什么时候）→ 正文（3～5 页，每页一个论点）→ 结论（要对方做什么）。
 
             ## 内容
@@ -537,7 +682,25 @@ object Skill {
             - 关键数字单独一页，比塞在要点里有力。
             - 同一页的数字必须同口径（都是月、都是万元），不要混着来。
             - 一页里只能有一个「最想让人记住的东西」；想不出是哪个，这页就该删。
-            - 详细论证不上面，留给口头讲和附录页。
+            - 详细论证不上页，留给口头讲和附录页。
+
+            ## 生成（pptx_write）
+
+            - **先按场合选 theme，整套一个，别每页换色**：mist 雾蓝（默认，日常汇报）/
+              ink 墨金（正式、答辩、给高层）/ forest 森绿（环保健康）/ warm 暖阳（生活食品亲子）/
+              minimal 极简灰（黑白稿）/ berry 梅紫（品牌文艺）；拿不准就 mist。
+            - 第 1 页不写 layout，自动出封面（title 主标题 + subtitle 副标题）。
+            - layout 14 种，按内容选，不写自动推断：content 正文要点（默认）/
+              stats 大数字（value/label/note，1～4 个，98%、-40% 这种值单独成页放大）/
+              two-col 双栏 / compare 对照（columns 正好两栏）/ table 真表格（head+rows，
+              12 行 6 列内，打开能直接改数）/ quote 金句（quote+author）/ section 章节过渡 /
+              timeline 时间线（≤5 节点）/ process 步骤（≤4 步）/ agenda 提纲（bullets 用
+              {text,sub}，sub 是灰色小字）/ image 图+图注（先 chart_write 出 PNG）/
+              image-full 裁边铺满整页 / closing 结尾页（缺省「谢谢观看」，不如写下一步行动）。
+            - 通用字段：kicker 眉题、subtitle 副标题、footer 页脚左文（如「数据来源：……」，
+              正式场合一定要写）；bullets 每条可以是 {text,sub}——主条讲结论，小字讲依据。
+            - 一次 pptx_write 最多 10 页，超了把大纲分两段、各调一次出两个文件——
+              工具会直接拒 longer 调用，硬塞只会得到写断的 JSON。总页数上限仍是 30。
 
             ## 不要
 
@@ -545,10 +708,10 @@ object Skill {
             - 不要用 emoji 当图标，不要堆感叹号。
             - 不要每页写满字然后念给观众听：页面是要点，讲的时候再展开。
             - 不要 10 页讲 10 个平行的点，观众一个都记不住。
+            - 最后一页别写「谢谢」→ 换成「结论 + 联系方式」或「下一步请谁做什么」。
 
             ## 交付
 
-            pptx_write 一次写完（每页 title + bullets），页数上限 50，多了拆成两个文件。
             交付时说「共 N 页，结构是……」，不要贴全文要点。
         """.trimIndent(),
 
@@ -625,7 +788,7 @@ object Skill {
 
             ## 文件格式
 
-            存成 `skills/<name>.md`，name 用英文小写加短横线（如 weekly-report）。开头必须有四行：
+            **纯文字技能**：存成 `skills/<name>.md`，name 用英文小写加短横线（如 weekly-report）。开头必须有四行：
 
                 ---
                 name: weekly-report
@@ -635,6 +798,34 @@ object Skill {
                 ---
 
             正文直接从「怎么做」开始，不写「你是一位资深 XX」这类角色铺垫——它不改变输出，只占 token。
+
+            ## 带工具的技能包
+
+            技能要「给模型新工具」而不是只教方法时，用目录包：
+
+                skills/stock/SKILL.md      ← 正文，同上（frontmatter 可省 name，用目录名）
+                skills/stock/tools.json    ← 工具声明 + 权限声明
+                skills/stock/quote.py      ← 脚本，跑在 python_run 的环境里
+
+            tools.json 的样子：
+
+                {"tools":[{"name":"stock_quote","desc":"查最新价","script":"quote.py",
+                  "parameters":{"type":"object","properties":{"code":{"type":"string"}},"required":["code"]},
+                  "timeout_sec":60}],
+                 "permissions":{"read":["."],"net":["qt.gtimg.cn"],"shell":false}}
+
+            规矩（都会在加载时被检查）：
+
+            - 工具名只用小写字母、数字、下划线，不能和内置工具重名（不能叫 fs_write）。
+            - 脚本必须是包目录里的 .py（不许带路径），一个包最多 6 个工具。
+            - **permissions 必须有**：read 读哪些目录、net 连哪些域名、shell 能不能调。
+              没写这段就装不上——脚本能跑代码，得先交底。不需要就写空对象 `"permissions":{}`。
+            - 脚本收到的是**整个参数 JSON 作为 argv[1]**：`json.loads(sys.argv[1])`。
+              工作目录是工作台根，读包内数据文件用 `os.path.dirname(__file__)` 定位。
+            - 输出打到 stdout（建议一行 JSON）；脚本失败就把原因说清，别静默返回空。
+
+            工具只在「加载了这个技能」的那轮任务里可用，任务结束自动消失——不用做清理，
+            也别指望它跨会话常驻。
 
             ## 写作分寸
 

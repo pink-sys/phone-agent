@@ -38,6 +38,42 @@ class MainActivity : Activity(), AgentHost.Listener {
     private lateinit var settings: AgentSettings
     private lateinit var container: FrameLayout
 
+    /**
+     * 浏览器停放位：收起浏览器页时 WebView 挪到这里。
+     *
+     * 不可见（INVISIBLE，不画、不吃手势），但**照样测量、照样排布**——
+     * 从视图树里摘下去的 WebView 宽高是 0，截出来一片空白，状态卡的缩略图就没得看；
+     * 停在这儿尺寸还在，agent 在聊天里点的每一步都能截到图。
+     */
+    private lateinit var browserDock: FrameLayout
+
+    /**
+     * 底部 tab 栏：聊天 / 工作台 / 拓展。放在页面容器**外面**——容器换页
+     * removeAllViews 清不到它，覆盖页（设置/定时任务/阅读页）打开时整条隐藏，
+     * 盖在当前 tab 上，「从哪打开回哪去」的套路不变。
+     */
+    private lateinit var bottomBar: LinearLayout
+
+    /** 当前 tab：0 聊天 / 1 工作台 / 2 拓展。覆盖页关闭时按它回到原 tab。 */
+    private var currentTab = 0
+
+    /** 键盘是否弹出（IME insets）：弹出时底栏让位隐藏，收起时恢复。 */
+    private var imeShowing = false
+
+    /** 拓展页（建一次缓存，同聊天页口径）。refresh 口用来重算卡片封面摘要。 */
+    private var extPage: ExtensionsPage.Page? = null
+
+    /** 正在看的卡片详情页（非空 = 一张覆盖页盖在拓展 tab 上，底栏让位）。 */
+    private var extCardPage: CardPage? = null
+
+    /** 卡片管理页（拓展页右上进入）：开关 + 排序，覆盖在拓展 tab 上。 */
+    private var extManageShowing = false
+    /** 生词本页（从每日单词 / 查词卡底部进入，覆盖在卡页上）。 */
+    private var vocabShowing = false
+
+    /** 管理页里动过开关/排序：拓展列表要整体重建（行序变了，refresh 只算摘要）。 */
+    private var extDirty = false
+
     private var onboarding: OnboardingUi? = null
     private var chat: ChatUi? = null
 
@@ -66,6 +102,23 @@ class MainActivity : Activity(), AgentHost.Listener {
         AgentHost.init(this)
         ApprovalUi.init(this)
 
+        // Shizuku 的 binder 是 Shizuku 服务启动后送来的：月溯进程比它先启动时
+        // pingBinder 一直是 false（设置页会误显示「未运行」）。sticky 监听一来就刷新。
+        ShizukuClient.listenForBinder {
+            runOnUiThread { if (settingsShowing) refreshSettings() }
+        }
+        // binder 死了 = 注入与后台启动全断，虚拟屏只剩空壳：直接拆屏，
+        // 设置页下次进来重新自检重建。不拆的话设置页还显示「就绪」骗人。
+        // 注意：这里拆的是 binder 死亡时的屏，不是「退出虚拟屏」——
+        // virtualCtl 的 off 路径仍不拆屏（拆了设置页跳「未启动」）。
+        ShizukuClient.listenForBinderDead {
+            BackgroundDisplay.destroy()
+            runOnUiThread { if (settingsShowing) refreshSettings() }
+        }
+        ShizukuClient.addPermissionListener { _, _ ->
+            runOnUiThread { if (settingsShowing) refreshSettings() }
+        }
+
         // 状态栏取页面渐变的顶端色，和下面那条渐变接得住，不会切成「灰条 + 浅蓝页」
         window.statusBarColor = Ui.BG_TOP
         window.navigationBarColor = Ui.BG_BOTTOM
@@ -74,7 +127,50 @@ class MainActivity : Activity(), AgentHost.Listener {
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
 
         container = FrameLayout(this).apply { background = Ui.screen(this@MainActivity) }
-        setContentView(container)
+        browserDock = FrameLayout(this).apply {
+            // 停放位**必须保持 VISIBLE，只是挪到屏幕外**。
+            // 用 INVISIBLE 会踩一个很隐蔽的坑：不可见的 View 会被 WebView 的渲染器
+            // 当成「不用画了」直接停掉合成，之后 `draw()` 拿到的永远是上一次的位图——
+            // 卡片上的缩略图就永远慢一帧（2026-12-09 真机反馈）。挪出屏幕既看不见，
+            // 又让 Chromium 照常出帧。别改成 alpha=0：ViewGroup 遇到透明子视图会跳过绘制。
+            translationX = -20_000f
+            isClickable = false
+            isFocusable = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        // 页面容器和停放位叠在同一个 FrameLayout 里。停放位先加（压在最底下），
+        // 加上整层挪出屏幕，两道保险——用户永远不会瞥见那半屏浏览器。
+        // 它只负责「让 WebView 有个尺寸、有画面」。底栏继续留在外面。
+        val stage = FrameLayout(this)
+        stage.addView(browserDock, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        stage.addView(container, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        // 根布局两层：页面容器（weight=1 吃满剩余高度）+ 底栏常驻。
+        // 换页只动容器，底栏永不被 removeAllViews 清掉；输入框打一半的字、
+        // 消息流滚动位置随缓存的 ChatUi 实例一起保住（tab 切换不再重建）。
+        val rootCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        rootCol.addView(stage, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        bottomBar = buildBottomBar()
+        rootCol.addView(bottomBar, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        // 键盘弹出时把底栏让给键盘（照 muse：输入时看不见那几个 tab）。
+        // 不走 IME insets：decorFitsSystemWindows 默认开启时系统把窗口先缩了，
+        // insets 报 0，判不出来。经典做法是量窗口高度——ADJUST_RESIZE 下
+        // 键盘一弹根布局就明显变矮，掉到屏幕八成以下即视为键盘在场。
+        val screenH = resources.displayMetrics.heightPixels
+        rootCol.viewTreeObserver.addOnGlobalLayoutListener {
+            val ime = rootCol.height < screenH * 0.8
+            if (ime != imeShowing) {
+                imeShowing = ime
+                updateBottomBar()
+            }
+        }
+        setContentView(rootCol)
+        // 停放位交给引擎：开页默认停这儿——有整屏尺寸、有画面、用户看不见。
+        // 想在界面上看页面，走卡片上的「回到浏览器」（那才是 build + addView 上屏）。
+        BrowserPage.dockHost = browserDock
         // 上次启动如果崩过，这里把异常抖出来：手机常年不接数据线，
         // 用户口述「闪退了」等于没有信息，一行异常名就够定位了。
         showLastCrash()
@@ -84,6 +180,11 @@ class MainActivity : Activity(), AgentHost.Listener {
         // 服务可能早就活着而网关被手动关过，这里补一次；不起也没关系，设置页能手动开。
         if (settings.gatewayOn) runCatching { LocalGateway.start(this) }
 
+        // 错过补跑：夜里进程被厂商冻结（连精确闹钟都不投递）时，任务到点没跑。
+        // 用户打开 app 的这一刻就是补跑的时机——后台读任务库、把过期的排进队列，
+        // 跑完结果照常走通知。执行前队列会复核，不会跟迟到的闹钟撞车双跑。
+        catchUpMissedAsync()
+
         route()
         requestNotificationPermission()
 
@@ -92,6 +193,9 @@ class MainActivity : Activity(), AgentHost.Listener {
             intent.removeExtra(EXTRA_OPEN_A11Y)
             container.post { openAccessibilityDetails() }
         }
+
+        // 分享面板冷启动时 intent 走 onCreate；分流必须等 chat 建好（route 里建），post 一步
+        maybeHandleShare(intent)
     }
 
     override fun onNewIntent(intent: Intent?) {
@@ -101,6 +205,16 @@ class MainActivity : Activity(), AgentHost.Listener {
             intent.removeExtra(EXTRA_OPEN_A11Y)
             container.post { openAccessibilityDetails() }
         }
+        // 月溯正开着时分享进来走这里——少这一处，前台分享就是静默丢失
+        maybeHandleShare(intent)
+        // 热启动（singleTop 复用实例）onCreate 不再跑——补跑不能只赌冷启动，
+        // 否则 app 一直挂在后台时错过任务永远等不到触发点
+        catchUpMissedAsync()
+    }
+
+    /** 错过补跑的统一触发点（冷启动 + 热启动各一次）。队列的 MODE 复核天然挡重复入队。 */
+    private fun catchUpMissedAsync() {
+        Thread { runCatching { TaskScheduler.catchUpMissed(this@MainActivity) } }.start()
     }
 
     /**
@@ -150,6 +264,21 @@ class MainActivity : Activity(), AgentHost.Listener {
         AgentHost.addListener(this)
         ApprovalUi.attach(this)
         A11yKeeper.addListener(keeperRestored)
+        // 浏览器只在前台工作：attach 之后工具才能调，退到后台（onStop）一摘就拒绝。
+        //
+        // 这里**不自动 resume**：从后台回来时页面仍是暂停的，状态卡上给「继续」，
+        // 用户点了才动（P0 §3.6 的「回来问一句要不要继续」搬到了卡片上，不再弹窗、不插消息）。
+        BrowserPage.attach(this)
+        BrowserPage.onOpenPage = { showBrowser() }
+        // 控制权变化（接管 / 交还 / 暂停 / 继续）**只写进状态卡的状态词**，不往聊天流里插小字：
+        // 状态词已经说了同一件事，再插一行居中灰字是重复的，还夹在气泡中间显得碎。
+        BrowserPage.onStateChanged = { refreshBrowserCard() }
+        // 仍然值得单独说一句的只剩「下载落地」这种状态词表达不了的结果事件。
+        BrowserPage.onNote = { note -> chat?.addNote(note) }
+        // 服务器浏览器的状态卡：轮询在后台线程里跑，只在有变化时回调到这里刷一次卡。
+        // 和浏览器同一个挂/摘口径——界面不在了就不该往一个死掉的 chat 里写字。
+        RelayWatch.onChanged = { refreshBrowserCard() }
+        refreshBrowserCard()
         refreshAccessibility()
         // 从系统设置页回来时，服务往往晚几百毫秒才绑定，补一次。
         container.postDelayed({ refreshAccessibility() }, 600)
@@ -159,23 +288,55 @@ class MainActivity : Activity(), AgentHost.Listener {
         AgentHost.removeListener(this)
         ApprovalUi.detach(this)
         A11yKeeper.removeListener(keeperRestored)
+        // 注意这里**不停浏览器**：切到别的页面、弹个对话框也会走 onPause，
+        // 而用户只是去聊天里说句话，不是不看了。真正的「后台」在 onStop。
         super.onPause()
+    }
+
+    override fun onStop() {
+        // 真退到后台 / 锁屏：这才该停。摘掉前台身份（browser_* 一律拒绝）并停渲染，
+        // 状态和登录态都留着，回来点「继续」就接着用。
+        BrowserPage.onOpenPage = null
+        BrowserPage.onStateChanged = null
+        BrowserPage.onNote = null
+        // 只摘回调，**不掐轮询**：服务器任务在云上跑，手机锁屏了也还在跑。
+        // 回来时把卡片画成最新的那一步，比回来才发现「停在半小时前」强。
+        RelayWatch.onChanged = null
+        BrowserPage.detach(this)
+        BrowserPage.pause("App 退到后台了")
+        // 进后台是「这次会话结束」最可靠的信号：顺手落盘并尝试一次记忆复盘。
+        // 复盘在低优先级线程里跑，失败静默跳过，不挡界面退出。
+        runCatching { AgentHost.saveCurrentSession() }
+        super.onStop()
     }
 
     override fun onDestroy() {
         dismissApproval()
+        chat?.hideAttach()   // 弹出的附件菜单还挂着的话先收，Dialog 窗口不收会 leak
         voice?.shutdown()
         voice = null
         mic?.destroy()
         mic = null
+        BrowserPage.release()
+        // 停放位是这一代 Activity 的 View：跟着一起撤，不然引擎会攥着一个死容器
+        BrowserPage.dockHost = null
         super.onDestroy()
     }
 
     // ---------------------------------------------------------------- 导航
 
     private fun route() {
-        if (!settings.onboardingDone || !Auth.isLoggedIn()) showOnboarding() else showChat()
+        // 「配好了」有两个来源：登录了 WorkBuddy，或者自己配了一条能用的通道。
+        // 原来只看登录，等于把「用自己的 API」这条路锁在门外——引导页上摆着这把钥匙，
+        // 却因为门锁认的不是它而进不去。
+        if (!settings.onboardingDone || !hasUsableChannel()) showOnboarding() else showChat()
     }
+
+    /** 有没有一条现在就能发请求的通道（内置=已登录，自定义=填了 key 且有模型）。 */
+    private fun hasUsableChannel(): Boolean =
+        Auth.isLoggedIn() || AgentHost.providers().any {
+            !it.builtin && it.models.isNotEmpty() && AgentHost.providerReady(it)
+        }
 
     private fun showOnboarding() {
         chat = null
@@ -194,6 +355,14 @@ class MainActivity : Activity(), AgentHost.Listener {
                 }
             },
             onOpenAccessibility = { openAccessibilitySettings() },
+            onUseOwnApi = {
+                // 从引导页直接进「添加通道」，存完就算配置完成，跳到聊天页——
+                // 不要求他先去登录一次再回来，那条路本来就不需要账号。
+                showProviderEditor(null) {
+                    settings.onboardingDone = true
+                    showChat()
+                }
+            },
             onOpenAppInfo = { openAppInfo() },
             onAllowBackground = { openBatterySettings() },
             onAutoRestore = { showKeeperGuide() },
@@ -214,13 +383,38 @@ class MainActivity : Activity(), AgentHost.Listener {
             view.showStep(2)
             view.setPermission(ServiceHealth.enabled(this))
         }
+        updateBottomBar()
     }
 
     private fun board(): OnboardingUi? = onboarding
 
+    /**
+     * 聊天 tab：实例只建一次（[buildChatPage]），切走再切回来只做装回——
+     * 输入框打了一半的字、消息流滚动位置都在 view 实例里，重建就全丢了。
+     * forkHere、onboarding 完成这些老调用点不用改：它们要的本来就是「回到聊天」。
+     */
     private fun showChat() {
         onboarding = null
-        val view = ChatUi(
+        // 切走之前先把工作台的滚动位置记下来：container 一换内容，
+        // 那个 ScrollView 就没了，等到下回进工作台再量只会量到聊天页（≈0）
+        stashWorkspaceScroll()
+        workspaceShowing = false
+        extManageShowing = false
+        currentTab = 0
+        if (chat == null) buildChatPage()
+        container.removeAllViews()
+        chat?.root?.let {
+            container.addView(it, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            ))
+        }
+        updateBottomBar()
+        refreshAccessibility()
+    }
+
+    /** 建聊天页并恢复当前会话历史（只在 chat == null 时走一次）。 */
+    private fun buildChatPage() {        val view = ChatUi(
             act = this,
             onSend = { text, images, payload -> send(text, images, payload) },
             onStop = { AgentHost.stop() },
@@ -234,17 +428,14 @@ class MainActivity : Activity(), AgentHost.Listener {
             onCamera = { pickPhoto(true) },
             onGallery = { pickPhoto(false) },
             onFile = { pickFile() },
+            onBrowser = { showBrowser() },
+            onBrowserAction = { act -> onBrowserCardAction(act) },
             onVoice = { toggleVoice() },
             onSpeak = { text -> speakAnswer(text) },
             onStopSpeak = { voiceOut().stop() },
             onFork = { index, answer -> forkHere(index, answer) },
         )
         chat = view
-        container.removeAllViews()
-        container.addView(view.root, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.MATCH_PARENT
-        ))
         val saved = AgentHost.currentHistory()
         if (saved != null && saved.length() > 0) {
             restoreTranscript(view, saved)
@@ -252,7 +443,264 @@ class MainActivity : Activity(), AgentHost.Listener {
             view.welcome()
         }
         view.setSessionTitle(currentSessionTitle())
-        refreshAccessibility()
+        // 浏览器任务跨会话常驻：恢复历史之后要把状态卡挂回来，
+        // 否则切出去再切回来，卡片就凭空消失了（任务其实还在跑）
+        refreshBrowserCard()
+    }
+
+    /** 拓展 tab：卡片列表页，实例只建一次（同聊天页口径）。 */
+    private fun showExt() {
+        onboarding = null
+        stashWorkspaceScroll()
+        currentTab = 2
+        workspaceShowing = false
+        extManageShowing = false
+        // 从详情页回来时缓存可能变了（学了新词），摘要在装回前重算一次
+        if (extPage == null) extPage = ExtensionsPage.build(
+            act = this,
+            onOpen = { id -> openExtCard(id) },
+            onManage = { showExtManage() },
+            settings = settings,
+        )
+        extPage?.refresh()
+        val root = extPage?.root ?: return
+        container.removeAllViews()
+        container.addView(root, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        updateBottomBar()
+    }
+
+    /**
+     * 打开一张卡片：整页覆盖在当前 tab 上（同设置页套路），底栏让位。
+     * 活卡各有自己的详情模板，这里按 id 分发；注册表 [ExtCards] 里没活的 id 直接不进。
+     */
+    private fun openExtCard(id: String) {
+        if (ExtCards.byId(id)?.live != true) return
+        val store = ExtensionStore(AgentHost.workDir())
+        val call = { server: String, tool: String, args: org.json.JSONObject ->
+            AgentHost.callCardTool(server, tool, args)
+        }
+        val page: CardPage = when (id) {
+            "word" -> ExtCardPage(
+                act = this,
+                store = store,
+                call = call,
+                onBack = { closeExtCard() },
+                onSettings = {
+                    closeExtCard()
+                    showSettings()
+                },
+                onChanged = { extPage?.refresh() },
+                onVocab = { showVocab() },
+            )
+            "weather" -> WeatherCardPage(
+                act = this,
+                store = store,
+                call = call,
+                onBack = { closeExtCard() },
+                onSettings = {
+                    closeExtCard()
+                    showSettings()
+                },
+                onChanged = { extPage?.refresh() },
+            )
+            "hotboard" -> HotboardCardPage(
+                act = this,
+                store = store,
+                call = call,
+                onBack = { closeExtCard() },
+                onSettings = {
+                    closeExtCard()
+                    showSettings()
+                },
+                onChanged = { extPage?.refresh() },
+            )
+            "parcel" -> ParcelCardPage(
+                act = this,
+                book = ParcelBook(AgentHost.workDir()),
+                call = call,
+                onBack = { closeExtCard() },
+                onSettings = {
+                    closeExtCard()
+                    showSettings()
+                },
+                onChanged = { extPage?.refresh() },
+            )
+            "dict" -> DictionaryCardPage(
+                act = this,
+                store = store,
+                book = DictBook(AgentHost.workDir()),
+                call = call,
+                onBack = { closeExtCard() },
+                onSettings = {
+                    closeExtCard()
+                    showSettings()
+                },
+                onChanged = { extPage?.refresh() },
+                onVocab = { showVocab() },
+            )
+            "recipe" -> RecipeCardPage(
+                act = this,
+                book = RecipeBook(AgentHost.workDir()),
+                call = call,
+                onBack = { closeExtCard() },
+                onSettings = {
+                    closeExtCard()
+                    showSettings()
+                },
+                onChanged = { extPage?.refresh() },
+            )
+            else -> return
+        }
+        extCardPage?.dispose()
+        extCardPage = page
+        container.removeAllViews()
+        container.addView(page.root, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        updateBottomBar()
+    }
+
+    private fun closeExtCard() {
+        extCardPage?.dispose()
+        extCardPage = null
+        reattachChat()
+    }
+
+    /**
+     * 生词本页：从卡页底部「生词本 N 个词」进入，覆盖在卡页上。
+     * 关闭按原路回卡页（root 还在，直接重挂，卡页状态不丢）。
+     */
+    private fun showVocab() {
+        vocabShowing = true
+        val page = VocabPage(
+            act = this,
+            store = ExtensionStore(AgentHost.workDir()),
+            onBack = { closeVocab() },
+            onChanged = { extPage?.refresh() },
+        )
+        container.removeAllViews()
+        container.addView(page.root, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        updateBottomBar()
+    }
+
+    private fun closeVocab() {
+        vocabShowing = false
+        val card = extCardPage
+        if (card != null) {
+            card.refresh()   // 生词本里可能标了掌握/移出，底部计数跟着刷新
+            container.removeAllViews()
+            container.addView(card.root, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        } else {
+            reattachChat()
+        }
+        updateBottomBar()
+    }
+
+    /**
+     * 卡片管理页：开关 + 排序，覆盖在拓展 tab 上（同设置页套路）。
+     * 开关/排序变更后原地重建整页——六行的页面没有局部刷新的价值。
+     */
+    private fun showExtManage() {
+        extManageShowing = true
+        val page = CardManagePage(
+            act = this,
+            settings = settings,
+            onBack = { closeExtManage() },
+            onChange = {
+                extDirty = true
+                if (extManageShowing) showExtManage()
+            },
+            onSettings = {
+                closeExtManage()
+                showSettings()
+            },
+        )
+        container.removeAllViews()
+        container.addView(page.root, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        updateBottomBar()
+    }
+
+    private fun closeExtManage() {
+        extManageShowing = false
+        if (extDirty) {
+            // 行序/显隐变了，缓存的列表实例作废，showExt 按新设置重建
+            extPage = null
+            extDirty = false
+        }
+        // 管理页只从拓展 tab 进入，关闭按原路回拓展列表
+        if (currentTab == 2) showExt() else reattachChat()
+    }
+
+    /**
+     * 底栏：聊天 / 工作台 / 拓展 三个 tab。竖排 wrapper 顶上一条发丝线把 tab 区
+     * 和消息流划开；选中项图标+文字（不靠猜），未选中只留图标。
+     */
+    private fun buildBottomBar(): LinearLayout {
+        val wrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        wrap.addView(View(this).apply {
+            setBackgroundColor(0x140B111F)
+        }, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(1)))
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(Ui.CARD)
+            setPadding(dp(8), dp(6), dp(8), dp(10))
+        }
+        val items = listOf(
+            Triple(0, "聊天", 0),
+            Triple(1, "工作台", 1),
+            Triple(2, "拓展", 2),
+        )
+        for ((tab, label, shape) in items) {
+            val col = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = android.view.Gravity.CENTER
+                // 涟漪按压反馈：点了看得见，不再「像没反应」
+                background = android.graphics.drawable.RippleDrawable(
+                    android.content.res.ColorStateList.valueOf(0x2E0B111F), null, null)
+            }
+            val icon = TabIconView(this, shape)
+            val tv = Ui.text(this, label, 10f, Ui.BRAND, true).apply {
+                gravity = android.view.Gravity.CENTER
+                setPadding(0, dp(2), 0, 0)
+            }
+            col.addView(icon, LinearLayout.LayoutParams(dp(26), dp(26)))
+            col.addView(tv)
+            col.setOnClickListener {
+                when (tab) {
+                    0 -> showChat()
+                    1 -> showWorkspace("tab")
+                    else -> showExt()
+                }
+            }
+            // 固定 48dp 高的整格点击区：文字显隐不改变格子大小，手指点歪一点也在区内
+            bar.addView(col, LinearLayout.LayoutParams(0, dp(48), 1f))
+        }
+        wrap.addView(bar, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        return wrap
+    }
+
+    /** 底栏显隐与选中态：覆盖页（设置/定时任务/阅读页/onboarding）或键盘弹出时整条让位。 */
+    private fun updateBottomBar() {
+        if (!::bottomBar.isInitialized) return
+        val covered = onboarding != null || settingsShowing ||
+            scheduledShowing || artifactShowing || browserShowing || extCardPage != null ||
+            extManageShowing || vocabShowing || imeShowing
+        bottomBar.visibility = if (covered) View.GONE else View.VISIBLE
+        val bar = bottomBar.getChildAt(1) as? LinearLayout ?: return
+        for (i in 0 until bar.childCount) {
+            val col = bar.getChildAt(i) as? LinearLayout ?: continue
+            val icon = col.getChildAt(0) as? TabIconView ?: continue
+            val tv = col.getChildAt(1) as? TextView ?: continue
+            val selected = i == currentTab
+            icon.tint = if (selected) Ui.BRAND else Ui.INK3
+            icon.alpha = if (selected) 1f else 0.55f
+            tv.visibility = if (selected) View.VISIBLE else View.GONE
+        }
     }
 
     /** 当前会话的标题，给顶栏胶囊用；还没起名（新会话）就显示「新对话」。 */
@@ -296,10 +744,15 @@ class MainActivity : Activity(), AgentHost.Listener {
                 else -> false
             }
         }
-        // 至少有一条真消息（user/assistant）才走流水账：只有 tool/error 的空壳不如老路径
+        // 至少有一条真消息（user/assistant）才走流水账：只有 tool/error 的空壳不如老路径。
+        // user 带 photos（纯图消息，气泡不写字）也算——text 空不算假消息，
+        // 误判会掉进 model-history 兜底渲染，用户发的照片就消失了。
         val hasChat = chatEntries.any {
-            (it.optString("type") == "user" || it.optString("type") == "assistant") &&
-                it.optString("text").isNotBlank()
+            when (it.optString("type")) {
+                "user" -> it.optString("text").isNotBlank() || it.optJSONArray("photos") != null
+                "assistant" -> it.optString("text").isNotBlank()
+                else -> false
+            }
         }
         if (hasChat) {
             restoreFromTranscript(view, chatEntries)
@@ -334,7 +787,7 @@ class MainActivity : Activity(), AgentHost.Listener {
 
     private fun paintTranscript(view: ChatUi, entries: List<JSONObject>, bitmaps: Map<String, Bitmap>) {
         val answers = StringBuilder()
-        for (e in entries) {
+        for ((ei, e) in entries.withIndex()) {
             when (e.optString("type")) {
                 "user" -> {
                     val photos = ArrayList<Bitmap>()
@@ -356,7 +809,11 @@ class MainActivity : Activity(), AgentHost.Listener {
                     if (text.isBlank()) continue
                     view.addAssistant(text, -1)
                     view.closeAssistant()
-                    answers.append(text).append('\n')
+                    // 只有最终回答才参与「按名字补产物卡」：中途说明里照样会提脚本名
+                    // （「find_fonts.py 写好了」），全扫进来，重进一次就堆回一屏
+                    // 中间产物卡（2026-11-24 实录）。最终回答 = 后面不再跟工具调用。
+                    val midTurn = entries.getOrNull(ei + 1)?.optString("type") == "tool"
+                    if (!midTurn) answers.append(text).append('\n')
                 }
                 "tool" -> {
                     val name = e.optString("name")
@@ -366,12 +823,13 @@ class MainActivity : Activity(), AgentHost.Listener {
                     val okFlag = e.optBoolean("ok", true)
                     val result = e.optString("result")
                     view.finishTool(okFlag, toolSummary(result), prettyResult(result))
-                    // 写文件类工具补产物卡。流水账的 result 截到 300 字，path 一般就在开头；
-                    // 截丢了还有 revealMentionedArtifacts 按回答里提到的文件名兜底。
+                    // 写文件类工具补产物卡——但只补登记过的成品，和实时路径
+                    // （AgentLoop 只给 isDelivered 的出卡）同一份判定；中间脚本
+                    // 靠上面的最终回答点名兜底。不滤的话重进一次堆一屏。
                     if (okFlag && (name == "fs_write" || name == "fs_edit")) {
                         val p = Regex("\"path\"\\s*:\\s*\"([^\"]+)\"").find(result)
                             ?.groupValues?.get(1).orEmpty()
-                        if (p.isNotEmpty()) view.addArtifact(p)
+                        if (p.isNotEmpty() && AgentHost.isDeliveredArtifact(p)) view.addArtifact(p)
                     }
                 }
                 "error" -> {
@@ -413,12 +871,16 @@ class MainActivity : Activity(), AgentHost.Listener {
                             )
                             continue
                         }
-                        // 带文件的历史：正文只给过模型，气泡里裁掉，留一句「含文件 xxx」
+                        // 带文件的历史：正文只给过模型，气泡里逐份裁掉，留一句「含文件 a、b」。
+                        // 一次分享多个文件时历史里会有好几个同样的标记，只认第一个会把
+                        // 后面的正文整段留在气泡里——所以按标记切，名字全列出来。
                         val marker = "\n---\n【用户附上文件："
                         val shown = AgentLoop.visibleUserText(if (content.contains(marker)) {
                             val head = content.substringBefore(marker).trim()
-                            val fname = content.substringAfter(marker, "").substringBefore("】")
-                            "$head（含文件 $fname）".trim()
+                            val names = content.split(marker).drop(1)
+                                .map { it.substringBefore("】").trim() }
+                                .filter { it.isNotEmpty() }
+                            "$head（含文件 ${names.joinToString("、")}）".trim()
                         } else content)
                         if (shown.isNotEmpty()) {
                             // 上一轮在这里收尾：过程收进一个折叠行，跟跑完时同一个形态
@@ -448,16 +910,20 @@ class MainActivity : Activity(), AgentHost.Listener {
                     // 只有工具调用的轮次也照样有思考，所以这段放在判断 content 之前。
                     val think = m.optString(AgentLoop.THINK_KEY, "")
                     if (think.isNotEmpty()) view.addThinkingHistory(think)
+                    val calls = m.optJSONArray("tool_calls")
                     val content = m.opt("content")
                     if (content is String && content.isNotEmpty()) {
                         // 带上历史下标：长按菜单的「从这里分叉」按它切历史
                         view.addAssistant(content, i)
                         view.closeAssistant()
-                        answers.append(content).append('\n')
+                        // 只有无 tool_calls 的 assistant 才是最终回答。带调用的中途
+                        // 说明照样会提脚本名，全扫进来恢复时就堆一屏中间产物卡
+                        // （2026-11-24 实录；实时路径只扫 finalText，这里对齐它）。
+                        if (calls == null) answers.append(content).append('\n')
                     }
-                    val calls = m.optJSONArray("tool_calls") ?: continue
-                    for (j in 0 until calls.length()) {
-                        val call = calls.optJSONObject(j) ?: continue
+                    val callList = calls ?: continue
+                    for (j in 0 until callList.length()) {
+                        val call = callList.optJSONObject(j) ?: continue
                         val fn = call.optJSONObject("function") ?: continue
                         val name = fn.optString("name")
                         val args = runCatching { JSONObject(fn.optString("arguments")) }
@@ -473,12 +939,13 @@ class MainActivity : Activity(), AgentHost.Listener {
                             toolSummary(result),
                             prettyResult(result),
                         )
-                        // 产物卡也要跟着历史画回来。只补消息不补卡片，
-                        // 用户重启 App 后就会发现「文档又看不到预览了」。
+                        // 产物卡跟着历史画回来，但只补登记过的成品——与实时路径
+                        // （AgentLoop 只给 isDelivered 的出卡）同一份判定；中间脚本
+                        // 靠最终回答点名兜底。不滤的话重进一次堆一屏中间产物。
                         if (name == "fs_write" || name == "fs_edit") {
                             val p = runCatching { JSONObject(result).optString("path") }
                                 .getOrNull().orEmpty()
-                            if (okFlag && p.isNotEmpty()) {
+                            if (okFlag && p.isNotEmpty() && AgentHost.isDeliveredArtifact(p)) {
                                 view.addArtifact(p)
                             }
                         }
@@ -564,7 +1031,7 @@ class MainActivity : Activity(), AgentHost.Listener {
         }
         stream.setLength(0)
         streamMark = 0
-        view.addUser(text)
+        view.addUser(text, photoUrls = images ?: emptyList())
         if (withAttachment) view.clearPendingImage()
         view.resetFooter()
         view.setRunning(true, "正在准备…")
@@ -616,7 +1083,7 @@ class MainActivity : Activity(), AgentHost.Listener {
         }
     }
 
-    /** 文件：系统文件选择器，md/txt/代码/docx/pptx/pdf 都从这进。 */
+    /** 文件：系统文件选择器，md/txt/代码/docx/pptx/pdf/zip 都从这进。 */
     private fun pickFile() {
         try {
             @Suppress("DEPRECATION")
@@ -692,6 +1159,29 @@ class MainActivity : Activity(), AgentHost.Listener {
             AttachPicker.cleanup(this)
             return
         }
+        // zip 走 dsh-Go 的路数：不替模型读包，把真文件放进工作台、给它 zip_unpack
+        // 让它自己解压自己浏览。附件文本只带条目清单（路径）+ 存放位置。
+        if (kind == "zip") {
+            val uploads = java.io.File(AgentHost.workDir(), "uploads").apply { mkdirs() }
+            val stored = java.io.File(uploads, "z${System.currentTimeMillis()}_${local.name}")
+            runCatching { local.copyTo(stored, overwrite = true) }
+                .onFailure {
+                    runOnUiThread { toast("zip 存进工作台失败：${it.message?.take(50)}") }
+                    AttachPicker.cleanup(this)
+                    return
+                }
+            val ex = FileText.extract(local, name)
+            runOnUiThread {
+                chat?.setPendingFile(
+                    name,
+                    ex.text + "\n\n〔这个 zip 已存到工作台 uploads/${stored.name}。" +
+                        "要读包内文件：zip_unpack 解压（可整包或按 entry 单解）后用 fs_list/fs_read 浏览〕",
+                )
+                toast("读好了，补一句话就能发")
+            }
+            AttachPicker.cleanup(this)
+            return
+        }
         val ex = FileText.extract(local, name)
         runOnUiThread {
             when {
@@ -704,6 +1194,183 @@ class MainActivity : Activity(), AgentHost.Listener {
             }
         }
         AttachPicker.cleanup(this)
+    }
+
+    // ---------------------------------------------------------------- 分享入口
+
+    /** 分享文件的大小上限。全类型接之后最常见的超限就是视频，明确人话拒绝，不默默失败。 */
+    private val SHARE_MAX_BYTES = 50L * 1024 * 1024
+
+    /**
+     * 一次分享里所有文件正文加起来的字数上限。
+     *
+     * 单份已经被 [FileText.MAX_CHARS]（48,000）截过，但多份加起来没上限：
+     * 一次分享五个大文件就是二十多万字直接进上下文，等于开局就顶到压缩线。
+     * 超出的那份降级成一行路径备注，模型要读就自己 fs_read——总比整轮直接被压掉强。
+     */
+    private val PENDING_TEXT_TOTAL_MAX = 96_000
+
+    /**
+     * 别的 App 分享进来（SEND / SEND_MULTIPLE，全类型接）。
+     *
+     * 两个入口都会走到这里：分享面板冷启动时 intent 在 onCreate 里，
+     * 月溯正开着时在 onNewIntent 里——只接一处，另一种情况就是静默丢内容。
+     *
+     * 最关键的一条：分享来的 content:// 只在对方授权那一刻能读，**必须立刻拷走字节**，
+     * 之后只用工作台里的路径。所以解析放后台线程紧跟着做，不在 UI 队列里排队。
+     *
+     * 第一版只「接住 + 挂草稿」，不替用户猜意图：文字进输入框、图挂待发区、
+     * 文件存工作台后把路径挂进输入框——用户补一句话再发（和语音听写同一个哲学）。
+     */
+    private fun maybeHandleShare(intent: Intent?) {
+        val action = intent?.action ?: return
+        if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return
+        // 消费完清掉 action：转屏/重建时 getIntent() 还是同一份，不清会重复导入一遍
+        runCatching { intent.action = null }
+        setIntent(intent)
+
+        // 分享进来通常是一件新事：开新会话挂草稿（newChat 同款语义：旧会话在跑也继续跑）
+        container.post {
+            // 工作台现在是 tab：分享当新事处理时把它收掉（showChat 会切回聊天 tab）
+            workspaceShowing = false
+            if (settingsShowing) closeSettings()
+            if (artifactShowing) closeArtifact()
+            showChat()
+            newChat()
+        }
+
+        Thread {
+            val text = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim().orEmpty()
+            // EXTRA_STREAM 按规范是 ArrayList（SEND 单张也在数组里）；有些 App 塞单个 Uri，都认
+            @Suppress("DEPRECATION")
+            val streams: List<Uri> = runCatching {
+                intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
+                    ?: intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)?.let { listOf(it) }
+                    ?: emptyList<Uri>()
+            }.getOrDefault(emptyList())
+
+            // 图先走视觉路（AttachPicker.pick 解不出来的一律当文件，不信 mime——
+            // 网上不少「图片」挂着 application/octet-stream 的名）
+            val picked = ArrayList<AttachPicker.Picked>()
+            val fileUris = ArrayList<Uri>()
+            var imgDropped = 0
+            for (u in streams) {
+                val p = runCatching { AttachPicker.pick(this, u) }.getOrNull()
+                if (p != null) {
+                    if (picked.size < MAX_ATTACH_IMAGES) picked.add(p) else imgDropped++
+                } else {
+                    fileUris.add(u)
+                }
+            }
+
+            // 非图的流：立刻拷进工作台 uploads/。纯文本/office 抽正文挂待发区，
+            // pdf/zip/不认识的存路径、只留一行备注。
+            //
+            // 为什么正文不再拼进输入框：那样等于全文进了用户消息——每轮重发、参与压缩，
+            // 一份几万字的文件直接把人顶到压缩线；而输入框里堆着半屏正文，用户也没法
+            // 往上补自己那句话。待发区本来就有这条路（附件选择器在用），正文只留在内存，
+            // 发送时才随 payload 进模型历史。
+            val pendingFiles = ArrayList<Pair<String, String>>() // (名字, 正文)
+            var pendingChars = 0
+            val shortNotes = ArrayList<String>() // 只留路径的一行行备注
+            var overLimit = 0
+            var fileFail = 0
+            val uploads = java.io.File(AgentHost.workDir(), "uploads").apply { mkdirs() }
+            // 名字里光有毫秒时间戳不够：一次分享里两个同名文件（两个文件夹都叫 report.pdf）
+            // 会在同一毫秒内处理，第二个把第一个覆盖掉。序号保证批内唯一。
+            var fi = 0
+            for (u in fileUris) {
+                val name = AttachPicker.displayName(this, u, "文件")
+                val safe = name.substringAfterLast('/').substringAfterLast('\\')
+                    .replace(Regex("[\\\\/:*?\"<>|]+"), "_").take(80).ifEmpty { "file" }
+                val stored = java.io.File(uploads, "share_${System.currentTimeMillis()}_${fi}_$safe")
+                fi++
+                val copied = runCatching {
+                    contentResolver.openInputStream(u)?.use { src ->
+                        java.io.FileOutputStream(stored).use { dst ->
+                            val buf = ByteArray(64 * 1024)
+                            var total = 0L
+                            var over = false
+                            while (true) {
+                                val n = src.read(buf)
+                                if (n < 0) break
+                                total += n
+                                if (total > SHARE_MAX_BYTES) { over = true; break }
+                                dst.write(buf, 0, n)
+                            }
+                            if (over) "over" else if (stored.length() > 0) "ok" else "empty"
+                        }
+                    } ?: "fail"
+                }.getOrDefault("fail")
+                if (copied == "over") { overLimit++; stored.delete(); continue }
+                if (copied != "ok") { fileFail++; continue }
+
+                val rel = "uploads/${stored.name}"
+                when (val kind = FileText.route(name)) {
+                    // PDF 正文走渲染通道。整次分享只有一个文件且是 PDF 时直接复用
+                    // renderPdf（≤上限整本拼长图挂待发区，超了弹选页框）——「分享一篇
+                    // 文档让月溯看看」是最常见场景，不该让用户再手动发一次。
+                    "pdf" -> if (fileUris.size == 1 && picked.isEmpty()) {
+                        shortNotes.add(
+                            "〔分享的 PDF《$name》已存到工作台 $rel，正文按页渲染成图挂在待发区〕")
+                        renderPdf(stored, name)
+                    } else {
+                        // 混着图/多文件时不动视觉通道（待发区一次只有一份图，别互相顶掉），存路径指路
+                        shortNotes.add(
+                            "〔分享的 PDF《$name》已存到工作台 $rel；要读内容可从工作台打开，或重新发一次这个文件〕")
+                    }
+                    // 不认识的类型不拦、不猜：存下来，模型自己看着办
+                    "unsupported" -> shortNotes.add(
+                        "〔分享的文件 $name 已存到工作台 $rel（约 ${stored.length() / 1_000_000} MB），月溯读不了这类内容〕")
+                    else -> {
+                        val ex = FileText.extract(stored, name)
+                        // zip 的解压指引跟正文拼在一起（和附件选择器同一条路），
+                        // 不另起一行备注：进了待发区还往输入框塞提示，用户不补话直接发，
+                        // 气泡里就冒出一段技术黑话。
+                        val body = if (kind == "zip") {
+                            ex.text + "\n\n〔这个 zip 已存到工作台 $rel。" +
+                                "要读包内文件：zip_unpack 解压后用 fs_list/fs_read 浏览〕"
+                        } else ex.text
+                        when {
+                            body.isBlank() -> shortNotes.add("〔$name 已存到工作台 $rel，但读不出文字内容〕")
+                            // 总量再卡一道：单文件有 FileText.MAX_CHARS 截断，多文件一起发
+                            // 还得防「一次把上下文灌爆」。超了的降级成路径，模型自己 fs_read。
+                            pendingChars + body.length <= PENDING_TEXT_TOTAL_MAX -> {
+                                pendingFiles.add(name to body)
+                                pendingChars += body.length
+                            }
+                            else -> shortNotes.add("〔$name 已存到工作台 $rel（正文太长，这次只发了路径）〕")
+                        }
+                    }
+                }
+            }
+
+            runOnUiThread {
+                // 顺序不能反：setPendingImages 会清掉待发文件（选择器单选语义），
+                // 所以先挂图、再挂文件——分享时两者可以同时出现在待发区。
+                if (picked.isNotEmpty()) chat?.setPendingImages(picked)
+                if (pendingFiles.isNotEmpty()) {
+                    chat?.setPendingFiles(pendingFiles.map { PendingFile(it.first, it.second) })
+                }
+                // 输入框只留：用户随分享带过来的那句话 + 路径备注。
+                // 正文一律不进输入框，有待发文件时留空等用户补一句。
+                val bits = ArrayList<String>()
+                if (text.isNotEmpty()) bits.add(text)
+                bits.addAll(shortNotes)
+                if (bits.isNotEmpty()) {
+                    chat?.setVoiceText(bits.joinToString("\n"))
+                    // 没有待发附件时顺手聚焦：纯文字分享可以直接改字发出去
+                    if (picked.isEmpty() && pendingFiles.isEmpty()) chat?.focusInput()
+                }
+                if (picked.isEmpty() && pendingFiles.isEmpty() && bits.isEmpty()) {
+                    toast("这条分享里没有能接住的内容")
+                }
+                if (imgDropped > 0) toast("一次最多带 $MAX_ATTACH_IMAGES 张，多出的 $imgDropped 张没接")
+                if (overLimit > 0) toast("$overLimit 个文件超过 50MB，没接住")
+                if (fileFail > 0) toast("$fileFail 个文件拷不进来（对方可能已退出分享）")
+            }
+            AttachPicker.cleanup(this)
+        }.start()
     }
 
     /**
@@ -852,7 +1519,7 @@ class MainActivity : Activity(), AgentHost.Listener {
         // 思考增量：不显示的话，用户面对的就是几秒纯空白，感觉「卡住了」
         override fun onThinking(delta: String) = post { if (mine) uiOnThinking(delta) }
         override fun onToolStart(name: String, args: JSONObject) = post { if (mine) uiOnToolStart(name, args) }
-        override fun onToolEnd(name: String, args: JSONObject, result: String, ok: Boolean) = post { if (mine) uiOnToolEnd(result, ok) }
+        override fun onToolEnd(name: String, args: JSONObject, result: String, ok: Boolean) = post { if (mine) uiOnToolEnd(name, result, ok) }
         override fun onImage(dataUrl: String) = post { if (mine) uiOnImage(dataUrl) }
 
         // 每轮结束就落一次盘：App 中途被杀（闪退、系统回收）最多丢当前这轮，
@@ -931,8 +1598,14 @@ class MainActivity : Activity(), AgentHost.Listener {
         chat?.setRunningText(toolRunningText(name))
     }
 
-    private fun uiOnToolEnd(result: String, ok: Boolean) {
+    private fun uiOnToolEnd(name: String, result: String, ok: Boolean) {
         chat?.finishTool(ok, toolSummary(result), prettyResult(result))
+        // 浏览器每走一步刷一次状态卡（原地更新同一张，不新发一条消息）。
+        // 数据从 BrowserPage 的快照取，不看工具返回值——返回值里没有标题、没有缩略图。
+        if (name.startsWith("browser_")) refreshBrowserCard()
+        // relay 跑完一次：如果是 browse，就从返回里取 task_id 开始盯状态文件。
+        // 这里不等用户开口——「任务一跑起来卡就自己出来」靠的就是这一下。
+        if (name == "relay") RelayWatch.offer(result)
         // 工具做完到模型出字之间有 1~3 秒的服务端处理（预填充/排队/思考），
         // 不说点什么的话，状态条就停在上一个动作上，看着像卡死。
         chat?.setRunningText("正在思考…")
@@ -1287,6 +1960,8 @@ class MainActivity : Activity(), AgentHost.Listener {
                     uiSession = m.id
                     running = busy
                     chat?.setRunning(busy)
+                    // 切会话：旧会话的浏览器卡不该跟过来；新会话要是有在跑的任务，卡要挂回去
+                    refreshBrowserCard()
                     sheet.dismiss()
                 }
                 row.setOnLongClickListener {
@@ -1596,6 +2271,11 @@ class MainActivity : Activity(), AgentHost.Listener {
     /** 上次设置页的滚动位置：拨开关/异步回调都是整页重画，不恢复就弹回顶部（真机反馈）。 */
     private var settingsScroll = 0
 
+    // ---- 定时任务页（列表 / 编辑）----
+    private var scheduledShowing = false
+    /** 正在编辑的任务 id；null = 不在编辑页，空串 = 新建。 */
+    private var scheduledEditing: String? = null
+
     /**
      * 工作台各层目录的滚动位置（key = 子目录相对路径，"" = 根目录）。
      * 一层一个位置：进子页、退回上层、开预览再回来，都各自回原处。
@@ -1637,8 +2317,18 @@ class MainActivity : Activity(), AgentHost.Listener {
      * 两处永远不会算岔。返回空串表示这行是静态文字，刷新时跳过。
      */
     private fun settingValue(title: String): String = when (title) {
-        "模型" -> ModelRegistry.resolve(AgentHost.modelId()).summary()
+        "模型" -> AgentHost.selection().summary()
+        "API 通道" -> {
+            val custom = AgentHost.providers().filterNot { it.builtin }
+            when {
+                custom.isEmpty() -> "只用 WorkBuddy"
+                custom.size == 1 -> "1 条 · ${custom[0].label}"
+                else -> "${custom.size} 条 · ${custom[0].label}…"
+            }
+        }
         "思考深度" -> thinkStatusText()
+        // 两家都没填也能搜（免 key + 抓取），所以这里说的是「怎么搜」而不是「能不能搜」
+        "搜索 API" -> SearchKeys.summary(this)
         "手机操控" -> if (accessibilityOn) "已开启" else "未开启"
         "悬浮状态窗" ->
             if (!settings.floatOn) "关"
@@ -1651,6 +2341,13 @@ class MainActivity : Activity(), AgentHost.Listener {
             val dir = getExternalFilesDir(null) ?: filesDir
             val n = Memory.entries(dir).size
             if (n == 0) "暂无记忆" else "已记 $n 条"
+        }
+        // 任务被用户在定时任务里删掉时，开关还开着——这里以「任务卡是否还在」为准，
+        // 显示「关」，避免设置页说开、实际不跑。
+        "每早简报" -> when {
+            !settings.briefOn -> "关"
+            !briefTaskAlive() -> "关（任务卡被删了，点一下重开）"
+            else -> "每天 " + briefTaskTime() + " · 有值得说的才推"
         }
         "技能包" -> if (!settings.skillsOn) "关"
         else {
@@ -1665,10 +2362,17 @@ class MainActivity : Activity(), AgentHost.Listener {
         "自动恢复无障碍" -> if (A11yKeeper.granted(this)) "已授权" else "未授权"
         "执行命令（shell）" -> if (settings.shellOn) "已打开" else "已关闭"
         "Python 环境" -> pyStatusText()
+        "MCP 服务" -> mcpStatusText()
+        "虚拟屏（聊天用）" -> bgStatusText()
         "自动朗读回答" -> if (settings.voiceOn) "每轮都念" else "关"
         "语音输入" -> voiceStatusText()
         "人情味" -> if (settings.emotionOn) "开 · 回答带温度" else "关"
         "任务后自动回对话页" -> if (settings.autoReturn) "开" else "关"
+        "定时任务" -> {
+            val tasks = TaskScheduler.store(this).all()
+            if (tasks.isEmpty()) "没建过"
+            else "已启用 ${tasks.count { it.enabled }} / ${tasks.size}"
+        }
         "状态行" -> "手机操控 " + (if (accessibilityOn) "已开启" else "未开启") +
             " · 命令行 " + (if (settings.shellOn) "开" else "关") +
             " · Python " + (if (settings.pyOn) "开" else "关")
@@ -1701,6 +2405,7 @@ class MainActivity : Activity(), AgentHost.Listener {
         container.addView(buildSettingsPage(), FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         restoreScroll(settingsScroll)
+        updateBottomBar()
     }
 
     private fun closeSettings() {
@@ -1711,9 +2416,18 @@ class MainActivity : Activity(), AgentHost.Listener {
     }
 
     override fun onBackPressed() {
-        if (artifactShowing) closeArtifact()
-        else if (workspaceShowing) closeWorkspace()
+        if (scheduledEditing != null) {
+            // 编辑页返回回列表，不直接退出
+            showScheduled()
+        } else if (scheduledShowing) {
+            closeScheduled()
+        } else if (browserShowing) closeBrowser()
+        else if (artifactShowing) closeArtifact()
+        else if (vocabShowing) closeVocab()
+        else if (extManageShowing) closeExtManage()
+        else if (extCardPage != null) closeExtCard()
         else if (settingsShowing) closeSettings()
+        // 工作台/拓展是 tab：返回键不抢，交给系统（退出）——切 tab 用底栏
         else super.onBackPressed()
     }
 
@@ -1772,6 +2486,16 @@ class MainActivity : Activity(), AgentHost.Listener {
         body.addView(settingsGroup("AI", listOf(
             settingsRow("✦", Ui.BRAND_BG, Ui.ON_BRAND_BG, "模型",
                 settingValue("模型")) { showModelPicker() },
+            // 和「模型」分开一行：那个是「用哪个」，这个是「有哪些能用」。
+            // 放一起会让「加一条通道」这件事埋在模型列表最右那个小小的 ＋ 里，找不到。
+            settingsRow("＋", Ui.BRAND_BG, Ui.ON_BRAND_BG, "API 通道",
+                settingValue("API 通道")) {
+                showProviderList()
+            },
+            // 「模型」管对话走哪条通道，「搜索 API」管联网查资料走哪个引擎。
+            // 分成两行是因为它们的 key 来自完全不同的两个服务，放在一起只会互相误导。
+            settingsRow("⌕", Ui.BRAND_BG, Ui.ON_BRAND_BG, "搜索 API",
+                settingValue("搜索 API")) { showSearchApi() },
             settingsRow("◐", Ui.BRAND_BG, Ui.ON_BRAND_BG, "思考深度",
                 settingValue("思考深度")) { showThinkPicker() },
             settingsRow("⇅", Ui.BRAND_BG, Ui.ON_BRAND_BG, "模型自检",
@@ -1779,7 +2503,7 @@ class MainActivity : Activity(), AgentHost.Listener {
             settingsRow("◇", Ui.BRAND_BG, Ui.ON_BRAND_BG, "网关自检",
                 "验 dsh-Go 那条路") { checkGateway() },
             settingsRow("⊞", Ui.BRAND_BG, Ui.ON_BRAND_BG, "接入 dsh-Go",
-                "本地网关") { showDshGoSetup() },
+                "本地网关 · 仅 WorkBuddy") { showDshGoSetup() },
         )), Ui.margin(this, bottom = 18))
 
         // ---- 权限
@@ -1826,6 +2550,11 @@ class MainActivity : Activity(), AgentHost.Listener {
             },
             settingsRow("◎", Ui.BRAND_BG, Ui.BRAND, "长期记忆",
                 settingValue("长期记忆")) { showMemory() },
+            settingsRow("◷", Ui.BRAND_BG, Ui.BRAND, "每早简报",
+                settingValue("每早简报")) {
+                toggleBriefing()
+                if (settingsShowing) refreshSettings()
+            },
             settingsRow("◈", Ui.BRAND_BG, Ui.BRAND, "技能包",
                 settingValue("技能包")) { showSkills() },
             settingsRow("↺", Ui.OK_BG, Ui.OK, "自动恢复无障碍",
@@ -1839,6 +2568,42 @@ class MainActivity : Activity(), AgentHost.Listener {
                 settingValue("Python 环境")) {
                 togglePy()
                 if (settingsShowing) refreshSettings()
+            },
+            settingsRow("⇄", Ui.BRAND_BG, Ui.BRAND, "MCP 服务",
+                settingValue("MCP 服务")) {
+                showMcp()
+                if (settingsShowing) refreshSettings()
+            },
+            settingsRow("▢", Ui.BRAND_BG, Ui.BRAND, "虚拟屏（聊天用）",
+                bgStatusText()) {
+                // 四段引导流：装 → 连 → 授权 → 自检。卡在哪段就引导哪段。
+                when {
+                    !ShizukuClient.installed(this) ->
+                        toast("先安装 Shizuku 管理器（GitHub 搜 rikka-shizuku，或应用商店）")
+
+                    !ShizukuClient.running() ->
+                        toast("Shizuku 在跑但月溯没连上：把月溯从最近任务划掉重开一次，binder 才会送到")
+
+                    !ShizukuClient.ready() -> {
+                        // 弹 Shizuku 的授权确认框（透明页）。同意后权限监听会刷新状态
+                        ShizukuClient.requestPermission(0)
+                        toast("在弹出的确认框里允许月溯，然后再点这里自检")
+                    }
+
+                    else -> {
+                        toast("正在自检虚拟屏…")
+                        Thread {
+                            val r = BackgroundDisplay.selfCheck(this)
+                            val msg = if (r.optBoolean("ok"))
+                                "就绪：displayId=${r.optInt("displayId")}，读到 ${r.optInt("nodes")} 个元素（空屏 0 个属正常）"
+                            else "不可用：${r.optString("error")}"
+                            runOnUiThread {
+                                toast(msg)
+                                settingsValueViews["虚拟屏（聊天用）"]?.let { it.text = bgStatusText() }
+                            }
+                        }.start()
+                    }
+                }
             },
         )), Ui.margin(this, bottom = 18))
 
@@ -1887,6 +2652,15 @@ class MainActivity : Activity(), AgentHost.Listener {
                 closeSettings()
                 val sid = uiSession ?: AgentHost.currentSessionId()
                 if (sid == null) toast("还没有会话") else showTranscript(sid, currentSessionTitle())
+            },
+        )), Ui.margin(this, bottom = 18))
+
+        // ---- 定时任务
+        body.addView(settingsGroup("定时任务", listOf(
+            settingsRow("◷", Ui.BRAND_BG, Ui.ON_BRAND_BG, "定时任务",
+                settingValue("定时任务")) {
+                closeSettings()
+                showScheduled()
             },
         )), Ui.margin(this, bottom = 18))
 
@@ -1949,6 +2723,429 @@ class MainActivity : Activity(), AgentHost.Listener {
         return wrap
     }
 
+    // ---------------------------------------------------------------- 定时任务
+
+    private fun showScheduled() {
+        scheduledShowing = true
+        scheduledEditing = null
+        // 任务库有变（立即跑完/闹钟跑完/删除）自动重画列表——跑完还停在「还没跑过」
+        // 是第一版被真机抓出来的毛病：页面只画一次，落盘了 UI 不知道
+        TaskScheduler.onChanged = scheduledRefresher
+        container.removeAllViews()
+        container.addView(buildScheduledListPage(), FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        updateBottomBar()
+    }
+
+    /** 列表页在显示时才响应库变更；编辑页不挂（重画会冲掉没保存的输入）。 */
+    private val scheduledRefresher = {
+        if (scheduledShowing && scheduledEditing == null) showScheduled()
+    }
+
+    /** 从编辑页返回回列表；从列表页返回回对话页。 */
+    private fun closeScheduled() {
+        scheduledShowing = false
+        scheduledEditing = null
+        TaskScheduler.onChanged = null
+        reattachChat()
+    }
+
+    private fun scheduledHead(title: String, onBack: () -> Unit, addBtn: (() -> Unit)? = null): View {
+        val head = Ui.row(this)
+        head.setPadding(dp(14), dp(14), dp(14), dp(4))
+        head.addView(Ui.text(this, "←", 17f, Ui.INK).apply {
+            gravity = android.view.Gravity.CENTER
+            contentDescription = "返回"
+            background = Ui.solid(this@MainActivity, Ui.GLASS, 20)
+            setOnClickListener { onBack() }
+        }, LinearLayout.LayoutParams(dp(40), dp(40)))
+        head.addView(Ui.text(this, title, 20f, Ui.INK, true).apply {
+            setPadding(dp(12), 0, 0, 0)
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        if (addBtn != null) {
+            head.addView(Ui.text(this, "＋", 17f, Ui.ON_BRAND_BG).apply {
+                gravity = android.view.Gravity.CENTER
+                contentDescription = "新建任务"
+                background = Ui.solid(this@MainActivity, Ui.BRAND_BG, 20)
+                setOnClickListener { addBtn() }
+            }, LinearLayout.LayoutParams(dp(40), dp(40)))
+        }
+        return head
+    }
+
+    private fun buildScheduledListPage(): View {
+        val page = Ui.column(this)
+        page.background = Ui.screen(this)
+        page.addView(scheduledHead("定时任务", { closeScheduled() }) { showScheduledEdit(null) })
+
+        val scroll = android.widget.ScrollView(this).apply { overScrollMode = View.OVER_SCROLL_NEVER }
+        val body = Ui.column(this)
+        body.setPadding(dp(16), dp(8), dp(16), dp(24))
+
+        val tasks = TaskScheduler.store(this).all().sortedBy { it.nextRunAt }
+        if (tasks.isEmpty()) {
+            val empty = Ui.column(this)
+            empty.background = Ui.solid(this, Ui.CARD, 18, Ui.LINE, 1)
+            empty.setPadding(dp(18), dp(20), dp(18), dp(20))
+            empty.addView(Ui.text(this, "还没建任务", 15f, Ui.INK, true))
+            empty.addView(Ui.text(this,
+                "到点它会自己跑：每天早报、定时提醒、定期汇总。右上角 ＋ 建一个，\n" +
+                    "先「立即跑」一次，跑通了再交给每天。", 12.5f, Ui.INK3).apply {
+                setPadding(0, dp(8), 0, 0)
+            })
+            body.addView(empty, Ui.margin(this, bottom = 12))
+        }
+
+        for (t in tasks) {
+            val card = Ui.column(this)
+            card.background = Ui.solid(this, Ui.CARD, 16, Ui.LINE, 1)
+            card.setPadding(dp(14), dp(12), dp(14), dp(10))
+
+            // 第一行：名字 + 启用开关
+            val r1 = Ui.row(this)
+            r1.addView(Ui.text(this, t.name, 15f, Ui.INK, true),
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            r1.addView(Ui.text(this, if (t.enabled) "已启用" else "已停用", 12f,
+                if (t.enabled) Ui.OK else Ui.INK4).apply {
+                setPadding(dp(10), dp(5), dp(10), dp(5))
+                background = Ui.solid(this@MainActivity, if (t.enabled) Ui.OK_BG else Ui.SOFT2, 12)
+                setOnClickListener {
+                    val updated = t.copy(enabled = !t.enabled)
+                    TaskScheduler.save(this@MainActivity, updated)
+                    showScheduled()   // 整页重画：行数少，重画比原地改简单可靠
+                }
+            })
+            card.addView(r1)
+
+            // 第二行：时间 + 授权档（锁屏也跑的任务额外标一下——它半夜会真的跑起来，
+            // 用户得能一眼看出这张卡不会安静跳过）
+            card.addView(Ui.text(this,
+                t.scheduleLabel() + " · " + authLabel(t.authTier) +
+                    (if (t.lockPolicy == LockPolicy.RUN_LOCKED) " · 锁屏也跑" else ""),
+                12f, Ui.INK3).apply {
+                setPadding(0, dp(5), 0, 0)
+            })
+            // 第三行：下次运行 / 最近状态
+            val next = if (t.enabled && t.nextRunAt > 0)
+                "下次 " + java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.US)
+                    .format(java.util.Date(t.nextRunAt)) else "不重复"
+            val last = when (t.lastStatus) {
+                RunStatus.OK -> "上次成功：" + t.lastNote.take(40)
+                RunStatus.SKIPPED -> "上次跳过：" + t.lastNote.take(40)
+                RunStatus.FAILED -> "上次失败：" + t.lastNote.take(40)
+                null -> "还没跑过"
+            }
+            card.addView(Ui.text(this, "$next\n$last", 12f, Ui.INK3).apply {
+                setPadding(0, dp(5), 0, 0)
+            })
+
+            // 操作行：立即跑 / 编辑 / 删除
+            val ops = Ui.row(this)
+            ops.setPadding(0, dp(8), 0, 0)
+            fun op(label: String, danger: Boolean = false, onClick: () -> Unit): View =
+                Ui.text(this, label, 12.5f, if (danger) Ui.DANGER else Ui.BRAND).apply {
+                    setPadding(dp(12), dp(6), dp(12), dp(6))
+                    background = Ui.solid(this@MainActivity, Ui.SOFT, 14)
+                }.also { o ->
+                    o.setOnClickListener { onClick() }
+                    ops.addView(o)
+                    (ops as ViewGroup).addView(
+                        View(this@MainActivity),
+                        LinearLayout.LayoutParams(dp(8), 1)
+                    )
+                }
+            op("立即跑") {
+                SchedulerService.runNow(this@MainActivity, t.id)
+                toast("已启动「${t.name}」")
+            }
+            op("编辑") { showScheduledEdit(t) }
+            op("删除", danger = true) {
+                Dlg.alert(this@MainActivity) {
+                    title = "删除「${t.name}」"
+                    message = "闹钟一并取消，运行记录清空。"
+                    danger = true
+                    positive = "删除"
+                    onPositive = {
+                        TaskScheduler.delete(this@MainActivity, t.id)
+                        showScheduled()
+                    }
+                    negative = "算了"
+                }
+            }
+            card.addView(ops)
+            body.addView(card, Ui.margin(this, bottom = 12))
+        }
+
+        scroll.addView(body)
+        page.addView(scroll, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        return page
+    }
+
+    private fun authLabel(tier: AuthTier): String = when (tier) {
+        AuthTier.READ_ONLY -> "只读"
+        AuthTier.PAUSE_BEFORE_SIDE_EFFECT -> "对外动作先停下"
+        AuthTier.ALLOWLIST -> "白名单"
+        AuthTier.FULL_DELEGATE -> "全权委托"
+    }
+
+    private fun showScheduledEdit(task: ScheduledTask?) {
+        scheduledShowing = true
+        scheduledEditing = task?.id ?: ""
+        container.removeAllViews()
+        container.addView(buildScheduledEditPage(task), FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        updateBottomBar()
+    }
+
+    private fun buildScheduledEditPage(task: ScheduledTask?): View {
+        val page = Ui.column(this)
+        page.background = Ui.screen(this)
+        page.addView(scheduledHead(
+            if (task == null) "新建任务" else "编辑任务",
+            { showScheduled() },
+        ))
+
+        val scroll = android.widget.ScrollView(this).apply { overScrollMode = View.OVER_SCROLL_NEVER }
+        val body = Ui.column(this)
+        body.setPadding(dp(16), dp(10), dp(16), dp(24))
+
+        val nameInput = EditText(this).apply {
+            hint = "任务名，比如：每日早报"
+            textSize = 14f
+            setSingleLine(true)
+            setTextColor(Ui.INK)
+            setHintTextColor(Ui.INK4)
+            setText(task?.name ?: "")
+            background = Ui.solid(this@MainActivity, Ui.SOFT, 12, Ui.LINE, 1)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+        }
+        body.addView(nameInput, Ui.margin(this, bottom = 10))
+
+        val promptInput = EditText(this).apply {
+            hint = "任务原文——就是平时跟它说话的那句话，比如：查一遍邮箱，把重要邮件汇总成三条"
+            textSize = 14f
+            setSingleLine(false)
+            minLines = 4
+            setTextColor(Ui.INK)
+            setHintTextColor(Ui.INK4)
+            setText(task?.prompt ?: "")
+            background = Ui.solid(this@MainActivity, Ui.SOFT, 12, Ui.LINE, 1)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+        }
+        body.addView(promptInput, Ui.margin(this, bottom = 12))
+
+        // 用局部变量持有当前档位，循环行只改文字
+        var kind = task?.kind ?: ScheduleKind.DAILY
+        var time = task?.time?.takeIf { it.isNotEmpty() } ?: "08:00"
+        var lock = task?.lockPolicy ?: LockPolicy.WAIT_UNLOCK
+        var tier = task?.authTier ?: AuthTier.PAUSE_BEFORE_SIDE_EFFECT
+
+        val timeInput = EditText(this).apply {
+            hint = "08:00"
+            textSize = 14f
+            setSingleLine(true)
+            setTextColor(Ui.INK)
+            setHintTextColor(Ui.INK4)
+            setText(time)
+            background = Ui.solid(this@MainActivity, Ui.SOFT, 12, Ui.LINE, 1)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+        }
+
+        fun kindLabel(k: ScheduleKind): String = when (k) {
+            ScheduleKind.DAILY -> "每天"
+            ScheduleKind.WEEKDAYS -> "工作日"
+            ScheduleKind.WEEKLY -> "每周几"
+            ScheduleKind.ONCE -> "只跑一次"
+        }
+
+        fun lockLabel(l: LockPolicy): String = when (l) {
+            LockPolicy.WAIT_UNLOCK -> "亮屏等解锁（5 分钟）"
+            LockPolicy.ONLY_UNLOCKED -> "亮屏未锁才跑"
+            LockPolicy.RUN_LOCKED -> "锁屏也跑（只做后台）"
+        }
+
+        // 三档各是什么意思，说在当场：这行字的差别决定了半夜是「安静地跑完」
+        // 还是「手机突然亮起来等你解锁」，光看档名猜不出来
+        fun lockHint(l: LockPolicy): String = when (l) {
+            LockPolicy.WAIT_UNLOCK ->
+                "到点先点亮屏幕叫你，5 分钟内解锁就开跑，等不到跳过并通知。"
+            LockPolicy.ONLY_UNLOCKED ->
+                "到点屏幕锁着就直接跳过，不留痕、不亮屏。"
+            LockPolicy.RUN_LOCKED ->
+                "跑脚本、联网搜索、整理文件这类不用看屏幕的活，锁着也照跑：" +
+                    "不点亮屏幕、不碰任何屏幕工具，做不了的部分会在结论里写清要你解锁。" +
+                    "半夜的活建议配「只读」，否则没人能点确认。"
+        }
+
+        val kindRow = Ui.row(this)
+        kindRow.setPadding(dp(14), dp(12), dp(14), dp(12))
+        kindRow.background = Ui.solid(this, Ui.CARD, 16, Ui.LINE, 1)
+        kindRow.addView(Ui.text(this, "重复", 13.5f, Ui.INK),
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val kindValue = Ui.text(this, kindLabel(kind), 13f, Ui.BRAND).apply {
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            background = Ui.solid(this@MainActivity, Ui.BRAND_BG, 12)
+            setOnClickListener {
+                kind = when (kind) {
+                    ScheduleKind.DAILY -> ScheduleKind.WEEKDAYS
+                    ScheduleKind.WEEKDAYS -> ScheduleKind.ONCE
+                    ScheduleKind.ONCE -> ScheduleKind.DAILY
+                    ScheduleKind.WEEKLY -> ScheduleKind.DAILY
+                }
+                text = kindLabel(kind)
+            }
+        }
+        kindRow.addView(kindValue)
+        body.addView(kindRow, Ui.margin(this, bottom = 10))
+
+        body.addView(Ui.text(this, "时间（24 小时制，如 08:00）", 12f, Ui.INK3).apply {
+            setPadding(dp(4), 0, 0, dp(6))
+        })
+        body.addView(timeInput, Ui.margin(this, bottom = 12))
+
+        val lockRow = Ui.row(this)
+        lockRow.setPadding(dp(14), dp(12), dp(14), dp(12))
+        lockRow.background = Ui.solid(this, Ui.CARD, 16, Ui.LINE, 1)
+        lockRow.addView(Ui.text(this, "锁屏时", 13.5f, Ui.INK),
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        // 提示行先建：档位按钮的点击回调要改它的文字（局部变量必须先声明后使用）
+        val lockHintView = Ui.text(this, lockHint(lock), 11.5f, Ui.INK3)
+        val lockValue = Ui.text(this, lockLabel(lock), 13f, Ui.BRAND).apply {
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            background = Ui.solid(this@MainActivity, Ui.BRAND_BG, 12)
+            setOnClickListener {
+                // 三档循环：亮屏等解锁 → 亮屏未锁才跑 → 锁屏也跑
+                lock = when (lock) {
+                    LockPolicy.WAIT_UNLOCK -> LockPolicy.ONLY_UNLOCKED
+                    LockPolicy.ONLY_UNLOCKED -> LockPolicy.RUN_LOCKED
+                    LockPolicy.RUN_LOCKED -> LockPolicy.WAIT_UNLOCK
+                }
+                text = lockLabel(lock)
+                lockHintView.text = lockHint(lock)
+            }
+        }
+        lockRow.addView(lockValue)
+        body.addView(lockRow, Ui.margin(this, bottom = 6))
+        lockHintView.setPadding(dp(4), 0, 0, dp(10))
+        body.addView(lockHintView)
+
+        val tierRow = Ui.row(this)
+        tierRow.setPadding(dp(14), dp(12), dp(14), dp(12))
+        tierRow.background = Ui.solid(this, Ui.CARD, 16, Ui.LINE, 1)
+        tierRow.addView(Ui.text(this, "无人值守", 13.5f, Ui.INK),
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        var tierBeforeFull: AuthTier? = null // 兼作"确认中"标记，防重复弹卡
+        val tierValue = Ui.text(this, authLabel(tier), 13f, Ui.BRAND).apply {
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            background = Ui.solid(this@MainActivity, Ui.BRAND_BG, 12)
+            setOnClickListener {
+                when (tier) {
+                    AuthTier.PAUSE_BEFORE_SIDE_EFFECT -> {
+                        tier = AuthTier.READ_ONLY
+                        text = authLabel(tier)
+                    }
+
+                    AuthTier.READ_ONLY -> {
+                        // 全权委托危险：点过去先弹确认，不确认就留在原档，不误触；
+                        // 确认框还开着就不再叠一层
+                        if (tierBeforeFull == null) {
+                            tierBeforeFull = tier
+                            Dlg.alert(this@MainActivity) {
+                                title = "全权委托确认"
+                                message = "这个任务到点运行时，所有拦截都会自动放行——" +
+                                    "包括点付款、转账、删除按钮，不会问你。" +
+                                    "只有任务内容完全可信、你自己担责时才开。"
+                                danger = true
+                                positive = "确认全权委托"
+                                onPositive = {
+                                    tier = AuthTier.FULL_DELEGATE
+                                    text = authLabel(tier)
+                                    tierBeforeFull = null
+                                }
+                                negative = "算了"
+                                onNegative = { tierBeforeFull = null }
+                            }
+                        }
+                    }
+
+                    else -> {
+                        tier = AuthTier.PAUSE_BEFORE_SIDE_EFFECT
+                        text = authLabel(tier)
+                    }
+                }
+            }
+        }
+        tierRow.addView(tierValue)
+        body.addView(tierRow, Ui.margin(this, bottom = 6))
+        body.addView(Ui.text(this,
+            "只读：只查只汇总，对外动作直接不做（无人值守最稳）。\n" +
+                "先停下：查和准备自动做，付款、发送前发通知等你点。\n" +
+                "全权委托：所有拦截自动放行，包括付款和删除——保存时还会再确认一次。",
+            11.5f, Ui.INK3).apply {
+            setPadding(dp(4), 0, 0, dp(10))
+        })
+
+        val save = Ui.text(this, "保存", 15f, Ui.ON_BRAND_BG).apply {
+            gravity = android.view.Gravity.CENTER
+            setPadding(0, dp(13), 0, dp(13))
+            background = Ui.solid(this@MainActivity, Ui.BRAND, 16)
+            setOnClickListener {
+                val name = nameInput.text.toString().trim()
+                val prompt = promptInput.text.toString().trim()
+                val t = timeInput.text.toString().trim()
+                if (name.isEmpty()) { toast("先给任务起个名字"); return@setOnClickListener }
+                if (prompt.isEmpty()) { toast("任务原文不能为空"); return@setOnClickListener }
+                if (ScheduledTask.parseTime(t).let { (h, m) -> h * 60 + m } == 8 * 60 &&
+                    t != "08:00" && !t.contains(":")) {
+                    toast("时间写成 HH:mm，比如 08:30"); return@setOnClickListener
+                }
+                val now = System.currentTimeMillis()
+                val base = task ?: ScheduledTask(
+                    id = ScheduledTask.newId(), name = name, prompt = prompt,
+                    kind = kind, time = t, createdAt = now,
+                )
+                val onceAt = if (kind == ScheduleKind.ONCE) {
+                    val cal = java.util.Calendar.getInstance()
+                    val (h, m) = ScheduledTask.parseTime(t)
+                    cal.set(java.util.Calendar.HOUR_OF_DAY, h)
+                    cal.set(java.util.Calendar.MINUTE, m)
+                    cal.set(java.util.Calendar.SECOND, 0)
+                    if (cal.timeInMillis <= now) cal.add(java.util.Calendar.DAY_OF_YEAR, 1)
+                    cal.timeInMillis
+                } else base.onceAt
+                val updated = base.copy(
+                    name = name, prompt = prompt, kind = kind, time = t,
+                    lockPolicy = lock, authTier = tier,
+                ).let { if (kind == ScheduleKind.ONCE) it.copy(onceAt = onceAt) else it }
+                if (tier == AuthTier.FULL_DELEGATE) {
+                    Dlg.alert(this@MainActivity) {
+                        title = "全权委托确认"
+                        message = "这个任务里所有审批都会自动放行，包括付款和发送。" +
+                            "只有你自己担责时才开。"
+                        danger = true
+                        positive = "确认全权委托"
+                        onPositive = {
+                            TaskScheduler.save(this@MainActivity, updated.copy(authTier = AuthTier.FULL_DELEGATE))
+                            showScheduled()
+                        }
+                        negative = "算了"
+                    }
+                } else {
+                    TaskScheduler.save(this@MainActivity, updated)
+                    showScheduled()
+                }
+            }
+        }
+        body.addView(save, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        scroll.addView(body)
+        page.addView(scroll, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        return page
+    }
+
     // ---------------------------------------------------------------- 工作台
 
     /**
@@ -1967,34 +3164,41 @@ class MainActivity : Activity(), AgentHost.Listener {
     private var workspaceFrom = "chat"
 
     /**
-     * 工作台：整页文件浏览（原来是个 AlertDialog，只有一坨文字路径）。
-     *
-     * 目录里每个文件一行卡片：文件名 + 大小 + 改动时间 + 删除钮，点开直接进阅读页预览——
-     * 「能点开的东西」比一段路径文字有用得多。顶部保留复制路径和清空两个操作。
+     * 工作台：现在是底部 tab 之一（原来是从聊天盖上来的覆盖页）。
+     * [from] 只剩记录用途（子目录刷新回调还认它），返回逻辑不再依赖——
+     * 想回聊天点底栏第一个 tab 就行。子目录导航照旧在容器里换页。
      */
     private fun showWorkspace(from: String = "chat") {
-        // 重画（删除文件/弹窗回调）时把当前位置记到当前这一层
-        if (workspaceShowing) workspaceScrolls[workspaceKey(workspaceFolder)] = rememberScroll()
+        // 重画（删除文件/弹窗回调）时把当前位置记到当前这一层。
+        // 只认「工作台真的在展示」的情况：从聊天 tab 切过来时容器里是聊天页，
+        // 这时候量到的滚动值不是工作台的，记进去就把原位置覆盖成 0（真机反馈：
+        // 每次回工作台都停在同一个位置）。
+        stashWorkspaceScroll()
         workspaceFrom = from
         workspaceShowing = true
+        extManageShowing = false
+        currentTab = 1
         renderWorkspace(workspaceKey(workspaceFolder))
+        updateBottomBar()
     }
 
-    private fun closeWorkspace() {
-        workspaceScrolls[workspaceKey(workspaceFolder)] = rememberScroll()
-        workspaceShowing = false
-        workspaceFolder = null
-        if (workspaceFrom == "settings") {
-            showSettings()
-        } else {
-            reattachChat()
+    /** 离开工作台 tab 前记下当前层的滚动位置；只有工作台页确实在展示时才算数。 */
+    private fun stashWorkspaceScroll() {
+        if (workspaceShowing && currentTab == 1) {
+            workspaceScrolls[workspaceKey(workspaceFolder)] = rememberScroll()
         }
+    }
+
+    /** 工作台页左上角的返回钮：子目录回上一层；根目录切回聊天 tab。 */
+    private fun backOutOfWorkspace() {
+        if (workspaceFolder.isNullOrEmpty()) showChat() else showWorkspaceAt(
+            workspaceFolder!!.substringBeforeLast('/', missingDelimiterValue = "").ifEmpty { null })
     }
 
     /** 进入某个子目录页（null = 回根目录）。删除文件等回调里的 showWorkspace(workspaceFrom) 会停在当前目录。 */
     private fun showWorkspaceAt(folder: String?) {
         // 换层之前先按「旧层」的 key 记账——否则旧页的偏移量会被记到目标层头上
-        if (workspaceShowing) workspaceScrolls[workspaceKey(workspaceFolder)] = rememberScroll()
+        stashWorkspaceScroll()
         workspaceFolder = folder
         workspaceShowing = true
         renderWorkspace(workspaceKey(folder))
@@ -2008,12 +3212,19 @@ class MainActivity : Activity(), AgentHost.Listener {
         restoreScroll(workspaceScrolls[restoreKey] ?: 0)
     }
 
-    /** 把对话页装回容器（设置/工作台等整页关闭时共用）。 */
+    /**
+     * 覆盖页（设置/定时任务/阅读页）关闭时回到**当前 tab**——不再是写死回聊天：
+     * 从工作台 tab 进设置又关掉，该回工作台还是回工作台。
+     */
     private fun reattachChat() {
-        container.removeAllViews()
-        chat?.root?.let {
-            container.addView(it, FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        when (currentTab) {
+            1 -> {
+                workspaceShowing = true
+                renderWorkspace(workspaceKey(workspaceFolder))
+                updateBottomBar()
+            }
+            2 -> showExt()
+            else -> showChat()
         }
     }
 
@@ -2058,8 +3269,6 @@ class MainActivity : Activity(), AgentHost.Listener {
         page.background = Ui.screen(this)
 
         // ---- 顶栏：返回圆钮 + 大标题 + 复制路径。子目录页标题显示目录名，返回回上一层
-        val backTo = if (folder == null) null
-        else folder.substringBeforeLast('/', missingDelimiterValue = "").ifEmpty { null }
         val head = Ui.row(this)
         head.setPadding(dp(14), dp(14), dp(14), dp(4))
         head.addView(Ui.text(this, "←", 17f, Ui.INK).apply {
@@ -2067,7 +3276,8 @@ class MainActivity : Activity(), AgentHost.Listener {
             contentDescription = "返回"
             background = Ui.solid(this@MainActivity, Ui.GLASS, 20)
             setOnClickListener {
-                if (backTo == null && folder == null) closeWorkspace() else showWorkspaceAt(backTo)
+                if (folder.isNullOrEmpty()) backOutOfWorkspace() else showWorkspaceAt(
+                    folder.substringBeforeLast('/', missingDelimiterValue = "").ifEmpty { null })
             }
         }, LinearLayout.LayoutParams(dp(40), dp(40)))
         head.addView(Ui.text(this,
@@ -2117,7 +3327,12 @@ class MainActivity : Activity(), AgentHost.Listener {
             }, LinearLayout.LayoutParams(dp(44), dp(44)))
             row.addView(Ui.text(this, "›", 14f, Ui.INK4))
 
-            row.setOnClickListener { showArtifactPreview(rel) }
+            // 预览统一按工作台根目录解析（对话页产物卡片、.artifacts.json 都是根相对）。
+            // 子目录页里 rel 是相对当前目录的，直接传会解析到根下不存在的路径——
+            // 2026-11-25 实录：文件夹里的每个文件点开都报「文件不见了」，用户还当技能
+            // 坏了把 hot-events-digest 删了。这里补上目录前缀，换成根相对再交出去。
+            val relForOpen = if (folder.isNullOrEmpty()) rel else "$folder/$rel"
+            row.setOnClickListener { showArtifactPreview(relForOpen) }
             body.addView(row, Ui.margin(this, bottom = 8))
         }
 
@@ -2202,6 +3417,113 @@ class MainActivity : Activity(), AgentHost.Listener {
     /** 阅读页正盖在对话页上；返回键先收阅读页，不直接退 App。 */
     private var artifactShowing = false
 
+    /** 前台浏览器页盖在对话页上。WebView 不随页面关闭销毁，回来还能接着用。 */
+    private var browserShowing = false
+
+    /**
+     * 把浏览器页推到界面上。
+     *
+     * 入口三个：卡片上的「回到浏览器」、附件菜单里的「浏览器」、以及看直播
+     * （[BrowserPage.openViewer] → onOpenPage）。**agent 开页不走这里**——
+     * 它只把 WebView 停进停放位，聊天界面不动，用户看卡片上的缩略图就行。
+     */
+    private fun showBrowser() {
+        if (browserShowing) return
+        // 没有活着的页面就别开一张空白浏览器页：那上面只有一个地址栏和「关闭」，
+        // 用户点进来只会以为界面坏了。说一句「让它开一个」比空页有用。
+        if (!BrowserPage.isOpen()) {
+            chat?.addNote("浏览器还没打开页面：跟月溯说「打开 xxx」就行。")
+            return
+        }
+        browserShowing = true
+        container.removeAllViews()
+        updateBottomBar()
+        container.addView(
+            BrowserPage.build(this, onClose = { closeBrowser() }),
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
+    }
+
+    /**
+     * 看服务器浏览器的直播。
+     *
+     * 地址现取现用，**只交给 WebView**：不打印、不进聊天、不写日志（验收 5 就是这条）。
+     * 关掉这个页面不会停服务器上的任务——[BrowserPage.openViewer] 不碰 /stream/stop，
+     * 真要停是在直播页里点「结束」。
+     */
+    private fun openLiveView() {
+        val url = RelayWatch.viewerUrl()
+        if (url == null) {
+            chat?.addNote("看直播要先配好 relay 的 token（工作台 skills/relay/token.txt）。")
+            return
+        }
+        if (!BrowserPage.openViewer(url)) {
+            chat?.addNote("App 不在前台，直播页开不了。切回月溯再点。")
+            return
+        }
+        showBrowser()
+    }
+
+    private fun closeBrowser() {
+        browserShowing = false
+        // 收起页面 ≠ 结束任务：WebView 挪进停放位接着跑（不调 onPause），
+        // agent 在聊天里发的指令照做。销毁或摘掉的话，页面、表单、登录态全没了，
+        // 而且宽高变 0，状态卡的缩略图也就再也刷新不了。
+        BrowserPage.dock(browserDock)
+        reattachChat()
+        updateBottomBar()
+        refreshBrowserCard()
+    }
+
+    /**
+     * 状态卡上的动作。
+     *
+     * `pause_toggle` 的方向在这里判，不看按钮上的字：卡片是异步刷新的，
+     * 用户手快时按钮文案可能落后一帧，以引擎当前状态为准永远是对的。
+     */
+    private fun onBrowserCardAction(action: String) {
+        when (action) {
+            "open" -> showBrowser()
+            // 服务器那张卡：点它就是看直播。地址含 token，只进 WebView，不进聊天、不进日志。
+            "relay_open" -> openLiveView()
+            "pause_toggle" ->
+                if (BrowserPage.snapshot().paused) BrowserPage.resume()
+                else BrowserPage.pause("你点了暂停")
+            "end" -> {
+                // 结束 = 彻底释放：页面已经销毁，别再把 WebView 挪进停放位（那里已经空了）。
+                // 收完直接回聊天，卡片留一条「已结束」的灰记录。
+                BrowserPage.endTask()
+                if (browserShowing) {
+                    browserShowing = false
+                    reattachChat()
+                    updateBottomBar()
+                }
+            }
+        }
+        refreshBrowserCard()
+    }
+
+    /**
+     * 把引擎的状态推给聊天里的卡。
+     *
+     * 只画、不碰 WebView——状态卡的数据只能来自 BrowserEngine（红线）。
+     * 别的会话的任务不显示：卡片跟着任务走，不跟着会话走，新开会话不该看见旧任务的卡。
+     */
+    private fun refreshBrowserCard() {
+        val c = chat ?: return
+        val sid = AgentHost.currentSessionId().orEmpty()
+        // 服务器任务先画：它和手机上的浏览器是两张卡、两个槽，互不顶替。
+        // 换会话就把旧会话那张留在原地（不重画），和前台卡一个口径。
+        RelayWatch.snapshot()?.let { r ->
+            if (r.session.isEmpty() || r.session == sid) c.browserCard(r)
+        }
+        val s = BrowserPage.snapshot()
+        if (s.taskId == 0L) return
+        if (s.session.isNotEmpty() && s.session != sid) return
+        c.browserCard(s)
+    }
+
     /**
      * 点产物卡片：整页阅读视图（照 dsh-Go 的预览版式）。
      *
@@ -2221,6 +3543,7 @@ class MainActivity : Activity(), AgentHost.Listener {
         if (ext in BINARY_ARTIFACTS) {
             artifactShowing = true
             container.removeAllViews()
+            updateBottomBar()
             if (ext == "pdf" || ext in BinaryPreview.IMAGE_EXT) {
                 container.addView(
                     BinaryPreview.build(this, f, path,
@@ -2282,6 +3605,7 @@ class MainActivity : Activity(), AgentHost.Listener {
             try {
                 artifactShowing = true
                 container.removeAllViews()
+                updateBottomBar()
                 container.addView(
                     HtmlPreview.build(this, dir, f, path,
                         onClose = { closeArtifact() },
@@ -2320,6 +3644,7 @@ class MainActivity : Activity(), AgentHost.Listener {
         // 从工作台点进预览前记住列表位置——返回时列表重画要回到原地
         if (workspaceShowing) workspaceScrolls[workspaceKey(workspaceFolder)] = rememberScroll()
         container.removeAllViews()
+        updateBottomBar()
         container.addView(
             ArtifactReader.build(
                 this, path, content, tail,
@@ -2347,6 +3672,7 @@ class MainActivity : Activity(), AgentHost.Listener {
         } else {
             reattachChat()
         }
+        updateBottomBar()
     }
 
     /**
@@ -2459,6 +3785,20 @@ class MainActivity : Activity(), AgentHost.Listener {
     }
 
     /** 设置行上 Python 的状态小字。 */
+    /** 虚拟屏（聊天用）的设置行状态：装/连/授/屏四道门，卡在哪道就说哪道。 */
+    private fun bgStatusText(): String = when {
+        // 版本是硬门槛：getWindowsOnAllDisplays 是 API 30+，以下读屏/输入/截图
+        // 三处直接报 UNSUPPORTED。放第一行，用户一眼就知道不是没装没授权。
+        Build.VERSION.SDK_INT < 30 -> "需要 Android 11+（当前 Android ${Build.VERSION.RELEASE}）"
+        !ShizukuClient.installed(this) -> "未安装 Shizuku"
+        !accessibilityOn -> "需要无障碍服务"
+        !ShizukuClient.running() -> "Shizuku 未连接（重启月溯）"
+        !ShizukuClient.ready() -> "Shizuku 未授权 · 点我授权"
+        // 屏在就是就绪：熄屏时系统会把虚拟屏标成暗态，但窗口树还在，照常操作
+        BackgroundDisplay.isAlive() -> "就绪"
+        else -> "未启动 · 点我自检"
+    }
+
     private fun pyStatusText(): String {
         if (!settings.pyOn) return "已关闭"
         // 下载中的进度优先（rootfs 目录要在解包阶段才出现，光看文件系统
@@ -2469,6 +3809,309 @@ class MainActivity : Activity(), AgentHost.Listener {
             java.io.File(dir, "pyver.txt").isFile -> "已就绪"
             dir.isDirectory -> "准备中"
             else -> "待下载（约 16MB）"
+        }
+    }
+
+    /** 设置行上 MCP 的状态小字：开关 + 库存里启用了几个服务。 */
+    private fun mcpStatusText(): String {
+        if (!AgentHost.mcpOn()) return "已关闭"
+        val all = AgentHost.mcpServers()
+        return if (all.isEmpty()) "已打开 · 库存里还没有服务"
+        else "已打开 · ${all.count { AgentHost.mcpServerOn(it.name) }}/${all.size} 个服务启用"
+    }
+
+    /**
+     * MCP 总开关。开启前过一遍确认，并顺便告诉用户配置文件在哪、格式长什么样——
+     * 这个能力没有引导页，设置弹窗就是唯一的说明书。
+     */
+    private fun toggleMcp() {
+        if (AgentHost.mcpOn()) {
+            AgentHost.setMcpOn(false)
+            toast("已关闭：外部工具服务不再接入")
+            return
+        }
+        val n = AgentHost.mcpServers().size
+        Dlg.alert(this) {
+            title = "打开 MCP 服务？"
+            message =
+                "打开后，助手可以调用你在工作台 mcp.json 里配置的外部工具服务（MCP 协议，HTTP 传输）。\n\n" +
+                (if (n == 0)
+                    "当前还没配置服务。配置方法：让助手在工作台建 mcp.json，格式：\n" +
+                    "{\"servers\":[{\"name\":\"名字\",\"url\":\"https://…/mcp\"," +
+                    "\"headers\":{\"Authorization\":\"Bearer 凭证\"}," +
+                    "\"tools\":[\"只要的工具名\"]}]}\n\n"
+                else "已配置 $n 个服务，下次对话生效。\n\n") +
+                "注意：mcp.json 可以由助手写入，但这里只放库存——具体连哪几个，进服务清单一个个拨。" +
+                "总开关和每服务开关都只有你能拨——配置里别放不想让它用的凭证。"
+            positive = "打开"
+            onPositive = {
+                AgentHost.setMcpOn(true)
+                toast("已打开。去服务清单里挑要用的")
+                if (settingsShowing) refreshSettings()
+                showMcp()
+            }
+            negative = "算了"
+        }
+    }
+
+    /**
+     * MCP 服务清单面板：看库存、单独开关。
+     *
+     * mcp.json 是库存（模型随时能写、能加新服务），这里拨的是「允许连接」的闸——
+     * 新出现的服务一律默认不连，总开关和每服务开关都只有用户能拨。
+     * 面板不做配置编辑：改库存该在工作台改 mcp.json（助手一句话就能帮改），手机上塞
+     * 一个 JSON 编辑器是帮倒忙。
+     */
+    private fun showMcp() {
+        val servers = AgentHost.mcpServers()
+        val dialog = android.app.Dialog(this, android.R.style.Theme_Translucent_NoTitleBar)
+
+        val scrim = Ui.column(this)
+        scrim.setBackgroundColor(0x660B111F)
+        scrim.gravity = android.view.Gravity.BOTTOM
+        scrim.setOnClickListener { dialog.dismiss() }
+
+        val card = Ui.column(this)
+        card.background = Ui.solidRadii(this, Ui.CARD, intArrayOf(dp(22), dp(22), 0, 0))
+        card.setPadding(dp(18), dp(16), dp(18), dp(18))
+        // 点卡片不该把卡片关掉（点击事件别冒泡到遮罩）
+        card.isClickable = true
+
+        val head = Ui.row(this)
+        head.addView(Ui.text(this, "MCP 服务", 17f, Ui.INK, true),
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        head.addView(Ui.text(this, "关闭", 13f, Ui.INK3).apply {
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setOnClickListener { dialog.dismiss() }
+        })
+        card.addView(head)
+
+        card.addView(Ui.text(this,
+            "工作台 mcp.json 里存着的服务都在这。新加的默认不连——拨「已启用」才接入下一次对话。",
+            11.5f, Ui.INK3).apply {
+            setLineSpacing(dp(3).toFloat(), 1f)
+            setPadding(0, dp(6), 0, dp(12))
+        })
+
+        // ---- 总开关
+        val master = Ui.row(this)
+        master.setPadding(dp(13), dp(12), dp(13), dp(12))
+        master.background = Ui.solid(this, Ui.SOFT, 14)
+        master.addView(Ui.text(this, "启用 MCP 服务", 14.5f, Ui.INK),
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        master.addView(Ui.text(this, if (AgentHost.mcpOn()) "开" else "关", 13f,
+            if (AgentHost.mcpOn()) Ui.BRAND else Ui.INK3, true))
+        master.setOnClickListener {
+            if (AgentHost.mcpOn()) {
+                AgentHost.setMcpOn(false)
+                toast("已关闭：外部工具服务不再接入")
+                if (settingsShowing) refreshSettings()
+                dialog.dismiss()
+                showMcp()
+            } else {
+                // 开要走确认弹窗（顺带看格式说明），确认后 onPositive 会重开本面板
+                dialog.dismiss()
+                toggleMcp()
+            }
+        }
+        card.addView(master, Ui.margin(this, bottom = 10))
+
+        // ---- 库存清单
+        val list = Ui.column(this)
+        if (servers.isEmpty()) {
+            list.addView(Ui.text(this,
+                "库存里还没有服务。让助手在工作台建 mcp.json，格式：\n" +
+                    "{\"servers\":[{\"name\":\"名字\",\"url\":\"https://…/mcp\"," +
+                    "\"headers\":{\"Authorization\":\"Bearer 凭证\"}," +
+                    "\"tools\":[\"只要的工具名\"]}]}",
+                12.5f, Ui.INK3).apply {
+                setLineSpacing(dp(3).toFloat(), 1f)
+                setPadding(dp(2), dp(10), dp(2), dp(10))
+            })
+        }
+        for (s in servers) {
+            val name = s.name
+            val on = AgentHost.mcpServerOn(name)
+            val row = Ui.row(this)
+            row.setPadding(dp(13), dp(11), dp(13), dp(11))
+            row.background = Ui.solid(this, if (on) Ui.CARD else Ui.SOFT, 14, Ui.LINE, 1)
+
+            val textBox = Ui.column(this)
+            textBox.addView(Ui.text(this, name, 14.5f, if (on) Ui.INK else Ui.INK3, true))
+            textBox.addView(Ui.text(this, s.url, 11f, Ui.INK3).apply {
+                setPadding(0, dp(3), 0, 0)
+            })
+            // 白名单服务显示取几个工具：聚合型服务不筛会把工具表占满，这个数字是唯一的提示
+            if (s.tools.isNotEmpty()) {
+                textBox.addView(Ui.text(this, "只取 ${s.tools.size} 个指定工具", 10.5f, Ui.INK3).apply {
+                    setPadding(0, dp(2), 0, 0)
+                })
+            }
+            // 工具选择入口：点这里进清单勾选，不触发整行的启用开关
+            textBox.addView(Ui.textButton(this, "选工具 ›", Ui.BRAND, 11f) {
+                showMcpTools(s)
+            }.apply { setPadding(0, dp(4), 0, 0) })
+            row.addView(textBox, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            // 整行点击就是开关：这里没有「正文」可看，开关就是全部操作
+            row.addView(Ui.text(this, if (on) "已启用" else "未启用", 11.5f,
+                if (on) Ui.BRAND else Ui.INK3, on).apply {
+                setPadding(dp(10), dp(10), dp(10), dp(10))
+            })
+            row.setOnClickListener {
+                val nowOn = AgentHost.toggleMcpServer(name)
+                toast(
+                    if (nowOn) "已启用「$name」，下一次对话接入"
+                    else "已停用「$name」，工具不再注册"
+                )
+                if (settingsShowing) refreshSettings()
+                dialog.dismiss()
+                showMcp()
+            }
+            list.addView(row, Ui.margin(this, bottom = 8))
+        }
+
+        val scroll = ScrollView(this).apply {
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addView(list)
+        }
+        card.addView(scroll, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            // 超过 4 个才限高滚动，否则底部留一大片空白更难看
+            if (servers.size > 4) height = dp(340)
+        })
+
+        scrim.addView(card)
+        dialog.setContentView(scrim)
+        dialog.show()
+    }
+
+    /** 服务 → 工具清单的内存缓存：面板反复开关不用每次都真连一遍。 */
+    private val mcpToolCache = HashMap<String, List<McpClient.McpToolDef>>()
+
+    /**
+     * 单个服务的工具清单：勾选哪些就只注册哪些（写回 mcp.json 的 tools 字段）。
+     * 读取要真连服务（initialize + tools/list），放后台线程；勾选即存，不用「完成」按钮。
+     * 一个都不勾 = 不过滤（默认取前 10 个）——和 mcp.json 里不写 tools 字段同义。
+     */
+    private fun showMcpTools(server: McpServer) {
+        val dialog = android.app.Dialog(this, android.R.style.Theme_Translucent_NoTitleBar)
+
+        val scrim = Ui.column(this)
+        scrim.setBackgroundColor(0x660B111F)
+        scrim.gravity = android.view.Gravity.BOTTOM
+        scrim.setOnClickListener { dialog.dismiss() }
+
+        val card = Ui.column(this)
+        card.background = Ui.solidRadii(this, Ui.CARD, intArrayOf(dp(22), dp(22), 0, 0))
+        card.setPadding(dp(18), dp(16), dp(18), dp(18))
+        card.isClickable = true
+
+        val head = Ui.row(this)
+        head.addView(Ui.text(this, server.name, 16f, Ui.INK, true),
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        head.addView(Ui.text(this, "关闭", 13f, Ui.INK3).apply {
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setOnClickListener { dialog.dismiss() }
+        })
+        card.addView(head)
+
+        card.addView(Ui.text(this, server.url, 11f, Ui.INK3).apply { setPadding(0, dp(3), 0, 0) })
+
+        val status = Ui.text(this, "正在读取工具清单…", 12f, Ui.INK3).apply { setPadding(0, dp(10), 0, dp(4)) }
+        card.addView(status)
+
+        val listBox = Ui.column(this)
+        val scroll = ScrollView(this).apply {
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addView(listBox)
+        }
+        card.addView(scroll, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            height = dp(380)
+        })
+
+        // 「不过滤」行 + 已勾选集合。勾了任何工具就是过滤模式；全不勾就是不过滤。
+        val selected = server.tools.toMutableSet()
+        val hint = Ui.text(this, "一个都不勾 = 不过滤（默认取前 10 个）", 11f, Ui.INK3)
+            .apply { setPadding(0, dp(6), 0, 0) }
+        card.addView(hint)
+
+        /** 按当前 selected 重画全部行。 */
+        fun renderTools(tools: List<McpClient.McpToolDef>) {
+            listBox.removeAllViews()
+            status.text = "共 ${tools.size} 个工具，已选 ${selected.size} 个" +
+                (if (selected.isEmpty()) "（不过滤）" else "")
+            for (t in tools) {
+                val picked = t.name in selected
+                val row = Ui.row(this)
+                row.setPadding(dp(10), dp(9), dp(10), dp(9))
+                row.background = Ui.solid(this, if (picked) Ui.SOFT else Ui.CARD, 12, Ui.LINE, 1)
+                val box = Ui.column(this)
+                box.addView(Ui.text(this, (if (picked) "✓ " else "○ ") + t.name, 13f,
+                    if (picked) Ui.BRAND else Ui.INK, picked))
+                if (t.desc.isNotEmpty()) {
+                    box.addView(Ui.text(this, t.desc.replace('\n', ' ').take(64), 10.5f, Ui.INK3).apply {
+                        setPadding(0, dp(2), 0, 0)
+                    })
+                }
+                row.addView(box)
+                row.setOnClickListener {
+                    if (t.name in selected) selected.remove(t.name) else selected.add(t.name)
+                    saveMcpTools(server, selected.toList())
+                    renderTools(tools)
+                }
+                listBox.addView(row, Ui.margin(this, bottom = 6))
+            }
+        }
+
+        // 先用缓存画（有的话），再后台刷新
+        mcpToolCache[server.name]?.let { renderTools(it) }
+        Thread {
+            val res = runCatching {
+                McpClient(server.name, server.url, server.headers).connect()
+            }.getOrNull()
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) {
+                    if (res == null || !res.ok) {
+                        if (mcpToolCache[server.name] == null) {
+                            status.text = "读取失败：${res?.error ?: "连接不上服务"}"
+                        }
+                    } else {
+                        mcpToolCache[server.name] = res.tools
+                        renderTools(res.tools)
+                    }
+                }
+            }
+        }.start()
+
+        scrim.addView(card)
+        dialog.setContentView(scrim)
+        dialog.show()
+    }
+
+    /** 把白名单写回 mcp.json 的 tools 字段（其他服务、其他字段原样保留）。 */    private fun saveMcpTools(server: McpServer, tools: List<String>) {
+        val f = java.io.File(AgentHost.workDir(), "mcp.json")
+        val parsed = runCatching {
+            org.json.JSONObject(f.readText(Charsets.UTF_8))
+        }.getOrElse {
+            toast("mcp.json 读不出来，改动没保存")
+            return
+        }
+        val arr = parsed.optJSONArray("servers") ?: run {
+            toast("mcp.json 格式不对，改动没保存")
+            return
+        }
+        for (i in 0 until arr.length()) {
+            val s = arr.optJSONObject(i) ?: continue
+            if (s.optString("name") != server.name) continue
+            if (tools.isEmpty()) s.remove("tools")
+            else s.put("tools", org.json.JSONArray(tools))
+        }
+        runCatching {
+            f.writeText(parsed.toString(1), Charsets.UTF_8)
+            AgentHost.refreshMcpRegistration()
+        }.onFailure {
+            toast("写 mcp.json 失败：${it.message}")
         }
     }
 
@@ -2536,7 +4179,9 @@ class MainActivity : Activity(), AgentHost.Listener {
                 this,
                 "dsh-Go 装官方版，不用改。设置 › 模型 › 添加渠道，协议选 OpenAI，填下面三项。\n" +
                     "请求先到本机网关，再由它按官方客户端的形态发出去——直连会被服务端判成" +
-                    "「非官方渠道」（11128），走这一层才稳。",
+                    "「非官方渠道」（11128），走这一层才稳。\n" +
+                    "这条网关只代理 WorkBuddy 通道（登录令牌 + 官方身份头），" +
+                    "和你在模型里选的自定义 API 通道无关。",
                 12.5f, Ui.INK2
             ).apply { setLineSpacing(dp(3).toFloat(), 1f) },
             Ui.margin(this, bottom = 10)
@@ -2547,7 +4192,7 @@ class MainActivity : Activity(), AgentHost.Listener {
         box.addView(
             fieldRow(
                 "模型 ID",
-                "hy4flash-free（当前免费）· glm-5.3-flash · deepseek-v4.1-flash …",
+                "hy4flash-free（当前倍率 x0.00）· glm-5.3-flash · deepseek-v4.1-flash …",
                 modelIds,
                 "现在「获取模型」能直接拉到整份清单；拉不到就手动添加 hy4flash-free"
             )
@@ -2700,22 +4345,23 @@ class MainActivity : Activity(), AgentHost.Listener {
     }
 
     /**
-     * 选模型。清单和桌面端那个下拉框一致，倍率只作参考——真实扣费看服务端返回的 usage。
+     * 选模型：底部升起的自绘卡片，顶部一排通道页签。
      *
-     * 17 项塞不进系统的单行单选列表（后半截会被省略号吃掉），所以每行自己画成两行：
-     * 上为模型名，下为一句话说明，右侧挂倍率；选中项左边带一条品牌色竖线。
-     * 这里不重启会话：切换只影响下一次请求，历史原样带过去。
-     */
-    /**
-     * 模型选择器：底部升起的自绘卡片（照会话抽屉的弹层质感）。
-     * 原来是系统 AlertDialog——方角白底、列表贴边、选中态只有底色没有标记，
-     * 和这套雾蓝界面明显不是一路的。
+     * 为什么要有页签：多通道之后「19 个模型」变成「几条通道 × 各自的清单」，
+     * 一锅端列出来用户分不清哪些是官方计费、哪些是自己填的 key。页签上的状态点
+     * 是必须的——自定义通道是用户自己加的，不标「配没配好」，点进去等一个 401 才知道就晚了。
+     *
+     * 列表仍是**单列**，没照 dsh-Go 的两列网格：那边模型名是「快速 / 均衡 / Hy3」两三个字，
+     * 我们这边是 `DeepSeek-V4.1-Flash` 这种，还要带一句说明和倍率，两列会挤成两行标题、
+     * 说明被吃掉，信息量反而比单列低。
      */
     private fun showModelPicker() {
-        val options = ModelRegistry.OPTIONS
-        var current = ModelRegistry.indexOf(AgentHost.modelId())
-        val dialog = android.app.Dialog(this, android.R.style.Theme_Translucent_NoTitleBar)
+        val providers = AgentHost.providers()
+        var pid = AgentHost.selection().providerId
+        var options = AgentHost.optionsOf(pid)
+        var currentKey = AgentHost.selection().key()
 
+        val dialog = android.app.Dialog(this, android.R.style.Theme_Translucent_NoTitleBar)
         val scrim = Ui.column(this)
         scrim.setBackgroundColor(0x660B111F)
         scrim.gravity = android.view.Gravity.BOTTOM
@@ -2735,25 +4381,61 @@ class MainActivity : Activity(), AgentHost.Listener {
         card.addView(head)
 
         card.addView(Ui.text(this,
-            "倍率是相对基准价的系数，真实扣费以服务端返回的用量为准。需要「看着屏幕点」的任务，选标注了「多模态」的更稳。",
+            "同一通道内换模型不动对话历史，下一句话生效；换通道会重连，任务在跑时先等它结束。" +
+                "倍率是相对基准价的系数，真实扣费以服务端返回的用量为准。" +
+                "加通道、改地址和 Key 在「设置 → API 通道」，长按页签也能改。",
             11.5f, Ui.INK3).apply {
             setLineSpacing(dp(3).toFloat(), 1f)
-            setPadding(0, dp(6), 0, dp(12))
+            setPadding(0, dp(6), 0, dp(10))
         })
 
-        // ---- 列表：每行一张圆角卡，选中的带主色竖条 + ✓
-        val rows = HashMap<Int, LinearLayout>()
+        // ---- 通道页签（横向可滚，最右是「＋」）
+        val tabScroll = android.widget.HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+        }
+        val tabRow = Ui.row(this)
+        tabRow.setPadding(0, 0, 0, dp(10))
+        tabScroll.addView(tabRow)
+        card.addView(tabScroll, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        // ---- 列表
+        val rows = HashMap<String, LinearLayout>()
         val listHolder = Ui.column(this)
         val scroll = android.widget.ScrollView(this).apply {
             overScrollMode = View.OVER_SCROLL_NEVER
             addView(listHolder)
         }
 
-        fun renderRow(position: Int) {
-            val o = options[position]
-            val picked = position == current
+        fun pick(m: ResolvedModel) {
+            AgentHost.setModel(m.key())
+            // 从 AgentHost 再读一次：切通道可能被「任务在跑」挡回来，界面得跟着真实状态走
+            chat?.setModel(AgentHost.selection())
+            val now = AgentHost.selection()
+            toast(
+                if (now.key() == m.key()) "已切换到 ${m.summary()}，下一句话就生效"
+                else "没切过去：任务在跑，先等它结束"
+            )
+            dialog.dismiss()
+        }
+
+        fun costOf(m: ResolvedModel): String = when {
+            !m.builtin -> {
+                val w = if (m.contextTokens >= 1000) "${m.contextTokens / 1000}K" else "${m.contextTokens}"
+                if (m.vision) w else "$w · 无图"
+            }
+            // auto 这类由服务端按任务定价的，没有固定倍率——显示「浮动」，别留空让人以为没数据。
+            // x0.00 不再翻译成「免费」：那是活动价，服务端一改这个数，写死的「免费」就成了假话
+            m.credit.isEmpty() -> "浮动"
+            else -> m.credit
+        }
+
+        fun renderRow(m: ResolvedModel) {
+            val key = m.key()
+            val picked = key == currentKey
             // 行结构固定为 [竖条 | 文字列 | 价签]，重画只换内容和底色，不重建视图
-            val row = rows.getOrPut(position) {
+            val row = rows.getOrPut(key) {
                 Ui.row(this@MainActivity).also { r ->
                     r.addView(View(this@MainActivity), LinearLayout.LayoutParams(
                         dp(3), dp(30)).apply { rightMargin = dp(11) })
@@ -2771,20 +4453,15 @@ class MainActivity : Activity(), AgentHost.Listener {
 
             val body = row.getChildAt(1) as LinearLayout
             body.removeAllViews()
-            body.addView(Ui.text(this@MainActivity, o.label, 14.5f,
+            body.addView(Ui.text(this@MainActivity, m.label, 14.5f,
                 if (picked) Ui.BRAND else Ui.INK, true))
-            if (o.note.isNotEmpty()) {
-                body.addView(Ui.text(this@MainActivity, o.note, 11.5f, Ui.INK3)
+            if (m.note.isNotEmpty()) {
+                body.addView(Ui.text(this@MainActivity, m.note, 11.5f, Ui.INK3)
                     .apply { setPadding(0, dp(2), 0, 0) })
             }
 
-            // auto 这类由服务端按任务定价的，没有固定倍率——显示「浮动」，别留空让人以为没数据
-            val cost = when {
-                o.credit.isEmpty() -> "浮动"
-                o.credit == "x0.00" -> "免费"
-                else -> o.credit
-            }
             while (row.childCount > 2) row.removeViewAt(row.childCount - 1)
+            val cost = costOf(m)
             row.addView(
                 Ui.text(this@MainActivity, if (picked) "✓ $cost" else cost, 11.5f,
                     if (picked) Ui.BRAND else Ui.INK3, picked).apply {
@@ -2792,26 +4469,96 @@ class MainActivity : Activity(), AgentHost.Listener {
                 }
             )
             row.setOnClickListener {
-                val old = current
-                current = position
-                AgentHost.setModel(o.id)
-                chat?.setModel(o)
-                toast("已切换到 ${o.label}，下一句话就生效")
-                // 让选中态先被看见，再关。
-                if (old != position) {
-                    renderRow(old)
-                    renderRow(position)
-                    scroll.postDelayed({ dialog.dismiss() }, 220)
+                currentKey = key
+                pick(m)
+            }
+        }
+
+        fun renderList() {
+            listHolder.removeAllViews()
+            rows.clear()
+            if (options.isEmpty()) {
+                listHolder.addView(Ui.text(this,
+                    "这条通道还没有模型。点上面的「＋」把模型补上。", 12f, Ui.INK3).apply {
+                    setPadding(dp(4), dp(12), 0, dp(12))
+                })
+                return
+            }
+            // 内置通道分两组：四个「档位」是按任务自动挑的，和具体模型是两个决策
+            val tierIds = setOf("auto", "fast-model", "balanced-model", "deep-model")
+            val groups: List<Pair<String, List<ResolvedModel>>> =
+                if (pid == Providers.WORKBUDDY) {
+                    listOf(
+                        "智能档位" to options.filter { it.modelId in tierIds },
+                        "具体模型" to options.filterNot { it.modelId in tierIds },
+                    ).filter { it.second.isNotEmpty() }
                 } else {
-                    dialog.dismiss()
+                    listOf(((options.firstOrNull()?.providerLabel ?: "自定义") + " 的模型") to options)
+                }
+            for ((title, items) in groups) {
+                listHolder.addView(Ui.text(this, title, 11f, Ui.INK3, true).apply {
+                    setPadding(dp(4), dp(6), 0, dp(6))
+                })
+                for (m in items) {
+                    renderRow(m)
+                    rows[m.key()]?.let { listHolder.addView(it, Ui.margin(this, bottom = 7)) }
                 }
             }
         }
 
-        for (i in options.indices) {
-            renderRow(i)
-            listHolder.addView(rows[i]!!, Ui.margin(this, bottom = 7))
+        fun renderTabs() {
+            tabRow.removeAllViews()
+            for (p in providers) {
+                val on = p.id == pid
+                val ready = AgentHost.providerReady(p)
+                val chip = Ui.row(this)
+                chip.setPadding(dp(12), dp(8), dp(12), dp(8))
+                chip.background = if (on) Ui.solid(this, Ui.BRAND_BG, 14)
+                else Ui.solid(this, Ui.CARD, 14, Ui.LINE, 1)
+                // 状态点：实心=配好了（内置=登录了，自定义=有 key），空心=还没配
+                chip.addView(View(this).apply {
+                    background = Ui.circle(this@MainActivity, if (ready) Ui.OK else Ui.INK4, 6)
+                }, LinearLayout.LayoutParams(dp(6), dp(6)).apply {
+                    rightMargin = dp(7)
+                    gravity = android.view.Gravity.CENTER_VERTICAL
+                })
+                chip.addView(Ui.text(this, p.label, 12.5f,
+                    if (on) Ui.BRAND else Ui.INK2, on))
+                chip.setOnClickListener {
+                    if (pid == p.id) return@setOnClickListener
+                    pid = p.id
+                    options = AgentHost.optionsOf(pid)
+                    renderTabs()
+                    renderList()
+                    scroll.scrollTo(0, 0)
+                }
+                // 长按自定义通道 = 编辑它（删、换 key、改模型都在那一页）
+                if (!p.builtin) {
+                    chip.setOnLongClickListener {
+                        dialog.dismiss()
+                        showProviderEditor(p) { reopenModelPicker() }
+                        true
+                    }
+                }
+                tabRow.addView(chip, LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                    .apply { rightMargin = dp(8) })
+            }
+            // 最右的「＋」：加一条通道
+            val add = Ui.text(this, "＋", 15f, Ui.INK2, true).apply {
+                gravity = android.view.Gravity.CENTER
+                setPadding(dp(14), dp(6), dp(14), dp(6))
+                background = Ui.solid(this@MainActivity, Ui.SOFT, 14, Ui.LINE, 1)
+                setOnClickListener {
+                    dialog.dismiss()
+                    showProviderEditor(null) { reopenModelPicker() }
+                }
+            }
+            tabRow.addView(add)
         }
+
+        renderTabs()
+        renderList()
 
         card.addView(scroll, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
@@ -2830,6 +4577,619 @@ class MainActivity : Activity(), AgentHost.Listener {
             setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         }
         dialog.show()
+        // 打开就滚到当前选中项：19 行、半屏高，选中项常在第二屏开外，每次都要先找一遍
+        scroll.post {
+            val y = rows[currentKey]?.top ?: return@post
+            scroll.scrollTo(0, (y - dp(6)).coerceAtLeast(0))
+        }
+    }
+
+    /** 保存完通道后把选择器重新打开——用户多半是想立刻用它。 */
+    private fun reopenModelPicker() {
+        container.post { if (!settingsShowing) showModelPicker() }
+    }
+
+    // ---------------------------------------------------------------- 搜索 API
+
+    /**
+     * 设置 › 搜索 API：Tavily / Keenable 两把 key，用户自己填。
+     *
+     * 三条界面规矩（和自定义通道的 key 同一套）：
+     *  - **不回显**：输入框只写占位「已填（留空不改）」，不把 key 读出来铺在屏幕上；
+     *  - **空 = 不改**：只想补一家时另一家留空就行，不会被顺手清掉；
+     *  - **清除要再确认一次**：删了就得重新去申请，不是一个手势的事。
+     *
+     * 为什么要这个入口：这两把 key 以前是编进包的，公开仓库一推送就等于公开。
+     * 现在填不填都能搜（没填走免 key 公共端点 + 网页抓取），填了才回到双引擎。
+     */
+    private fun showSearchApi() {
+        val box = Ui.column(this)
+        box.setPadding(dp(2), dp(6), dp(2), dp(2))
+
+        box.addView(Ui.text(this,
+            "联网搜索用，填不填都能搜：\n" +
+                "· 填了：按内容分流（中文走 Tavily，英文与评测走 Keenable），互为兜底。\n" +
+                "· 没填：先试 Keenable 免 key 公共端点（3 秒超时），失败落到网页抓取链路；" +
+                "免 key 连续失败 3 次会停 10 分钟，到点自动再试。\n" +
+                "key 存在 AndroidKeyStore 加密的抽屉里，日志出口统一脱敏。",
+            11.5f, Ui.INK3).apply {
+            setLineSpacing(dp(3).toFloat(), 1f)
+            setPadding(0, dp(2), 0, dp(6))
+        })
+
+        val inputs = LinkedHashMap<String, EditText>()
+        for (item in SearchKeys.ALL) {
+            val filled = SearchKeys.has(this, item.id)
+            val head = Ui.row(this)
+            head.addView(
+                Ui.text(this, item.label, 12f, Ui.INK2, true),
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            )
+            head.addView(Ui.text(this, if (filled) "已填" else "未填", 11f, if (filled) Ui.OK else Ui.INK4))
+            box.addView(head, Ui.margin(this, top = 10, bottom = 2))
+            box.addView(
+                Ui.text(this, item.hint, 10.5f, Ui.INK4).apply { setPadding(dp(2), 0, 0, dp(4)) }
+            )
+            val input = EditText(this).apply {
+                textSize = 13.5f
+                // 不回显：已存的 key 一个字都不读出来
+                hint = if (filled) "已填（留空不改）" else "粘贴 key"
+                inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                    android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+                setSingleLine(true)
+                setTextColor(Ui.INK)
+                setHintTextColor(Ui.INK4)
+                background = Ui.solid(this@MainActivity, Ui.SOFT, 12, Ui.LINE, 1)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+            }
+            inputs[item.id] = input
+            box.addView(input)
+        }
+
+        box.addView(Ui.text(this, "免费额度与申请：", 10.5f, Ui.INK4).apply {
+            setPadding(dp(2), dp(12), 0, dp(2))
+        })
+        for (item in SearchKeys.ALL) {
+            box.addView(Ui.text(this, item.label + " → " + item.site, 11f, Ui.BRAND).apply {
+                setPadding(dp(2), dp(2), 0, dp(2))
+                setOnClickListener {
+                    runCatching {
+                        startActivity(
+                            Intent(Intent.ACTION_VIEW, Uri.parse("https://" + item.site))
+                        )
+                    }
+                }
+            })
+        }
+
+        Dlg.alert(this) {
+            title = "搜索 API"
+            view = box
+            viewMaxHeightDp = 460
+            positive = "保存"
+            onPositive = {
+                var saved = 0
+                val warns = ArrayList<String>()
+                for (item in SearchKeys.ALL) {
+                    val raw = inputs[item.id]?.text?.toString().orEmpty()
+                    // 留空 = 不改：只想补一家的时候，另一家不该被顺手清掉
+                    if (raw.isBlank()) continue
+                    SearchKeys.set(this@MainActivity, item.id, raw)
+                    saved++
+                    SearchKeys.formatWarning(item.id, raw)?.let { warns.add(it) }
+                }
+                if (saved == 0) {
+                    toast("没改动（留空 = 不改；要删就点「清除」）")
+                } else {
+                    toast("已保存 $saved 把 key，下一次搜索就生效")
+                    // 格式明显不对时补一句，别让人等到搜索 401 再回来怀疑
+                    warns.firstOrNull()?.let { toast(it) }
+                }
+                if (settingsShowing) refreshSettings()
+            }
+            neutral = "清除"
+            onNeutral = { confirmClearSearchKeys() }
+            negative = "取消"
+        }
+    }
+
+    /** 清除是第二个确认框：key 删了就得重新去申请，不该一个手势完成。 */
+    private fun confirmClearSearchKeys() {
+        Dlg.alert(this) {
+            title = "清除搜索 key"
+            message = "清除后搜索改用 Keenable 免 key 公共端点（限流更严、条数可能偏少），" +
+                "再不行落到网页抓取。要恢复双引擎得重新填 key。"
+            positive = "清除"
+            danger = true
+            onPositive = {
+                // 这里的隐式 this 是 Dlg.Builder，不是 Activity——要显式限定
+                SearchKeys.ALL.forEach { SearchKeys.clear(this@MainActivity, it.id) }
+                toast("已清除，搜索改用免 key + 网页抓取")
+                if (settingsShowing) refreshSettings()
+            }
+            negative = "算了"
+        }
+    }
+
+    // ---------------------------------------------------------------- 通道（自定义 API）
+
+    /**
+     * 设置里的「API 通道」：所有通道列一遍，点一条直接进编辑。
+     *
+     * 之前这一行点开只有「新增」：已有通道的编辑藏在模型选择器的长按页签里，一个字提示
+     * 都没有，第一次用的人找不到（1.7.84 真机验收就卡在这）。通道是配置项，入口该在
+     * 设置页；长按页签那条近路留着，但不再当唯一入口。
+     */
+    private fun showProviderList() {
+        val dialog = android.app.Dialog(this, android.R.style.Theme_Translucent_NoTitleBar)
+        val scrim = Ui.column(this)
+        scrim.setBackgroundColor(0x660B111F)
+        scrim.gravity = android.view.Gravity.BOTTOM
+
+        val card = Ui.column(this)
+        card.background = Ui.solidRadii(this, Ui.CARD, intArrayOf(dp(22), dp(22), 0, 0))
+        card.setPadding(dp(18), dp(16), dp(18), dp(18))
+
+        val head = Ui.row(this)
+        head.addView(Ui.text(this, "API 通道", 17f, Ui.INK, true),
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        head.addView(Ui.text(this, "关闭", 13f, Ui.INK3).apply {
+            setPadding(dp(10), dp(6), dp(2), dp(6))
+            setOnClickListener { dialog.dismiss() }
+        })
+        card.addView(head)
+        card.addView(Ui.text(this,
+            "点一条进去改：地址、Key、模型清单，或者删掉。改完立刻生效，下一句话用新配置。",
+            11.5f, Ui.INK3).apply {
+            setLineSpacing(dp(3).toFloat(), 1f)
+            setPadding(0, dp(6), 0, dp(10))
+        })
+
+        // 状态点：实心 = 配好了（内置=登录了，自定义=有 key），空心 = 还没配
+        for (p in AgentHost.providers()) {
+            val row = Ui.column(this)
+            row.setPadding(dp(14), dp(11), dp(14), dp(11))
+            row.background = Ui.solid(this, Ui.CARD, 14, Ui.LINE, 1)
+            val line = Ui.row(this)
+            line.addView(View(this).apply {
+                background = Ui.circle(this@MainActivity,
+                    if (AgentHost.providerReady(p)) Ui.OK else Ui.INK4, 6)
+            }, LinearLayout.LayoutParams(dp(6), dp(6)).apply {
+                rightMargin = dp(9)
+                gravity = android.view.Gravity.CENTER_VERTICAL
+            })
+            line.addView(Ui.text(this, p.label, 14.5f, Ui.INK, true),
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            line.addView(Ui.text(this, if (p.builtin) "官方" else "›", 12f, Ui.INK3))
+            row.addView(line)
+            // 自定义通道给「哪个域名 + 几个模型」：光看名字记不住是哪家的
+            row.addView(Ui.text(this,
+                if (p.builtin) "登录态通道 · 不用在这里配"
+                else "${p.baseUrl.substringAfter("://", p.baseUrl).substringBefore("/")} · ${p.models.size} 个模型",
+                11.5f, Ui.INK3).apply { setPadding(dp(15), dp(3), 0, 0) })
+            row.setOnClickListener {
+                if (p.builtin) {
+                    toast("官方通道跟着登录态走，不用在这里配")
+                    return@setOnClickListener
+                }
+                dialog.dismiss()
+                showProviderEditor(p) { if (settingsShowing) refreshSettings() }
+            }
+            card.addView(row, Ui.margin(this, bottom = 8))
+        }
+
+        card.addView(Ui.text(this, "＋ 添加一条通道", 13f, Ui.BRAND, true).apply {
+            gravity = android.view.Gravity.CENTER
+            setPadding(0, dp(12), 0, dp(12))
+            background = Ui.solid(this@MainActivity, Ui.BRAND_BG, 14)
+            setOnClickListener {
+                dialog.dismiss()
+                showProviderEditor(null) { if (settingsShowing) refreshSettings() }
+            }
+        }, Ui.margin(this, top = 4))
+
+        scrim.addView(card, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        scrim.setOnClickListener { dialog.dismiss() }
+        card.setOnClickListener { }
+        dialog.setContentView(scrim)
+        dialog.window?.apply {
+            setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+            setGravity(android.view.Gravity.BOTTOM)
+            setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        }
+        dialog.show()
+    }
+
+    /**
+     * 添加 / 编辑一条自定义通道。
+     *
+     * 表单刻意只有五格：名称、地址、路径、Key、模型清单。能力（窗口、视觉）跟着模型走，
+     * 但第一版把它们塞进清单文本里（`id|64K`）而不是再摆一排开关——多一个开关就多一个
+     * 填错的机会，而 90% 的人只需要「粘贴 base_url + key + 模型名」。
+     *
+     * 「能看图」单独一个开关而不是每个模型一个：同一家网关下模型的能力通常一致，
+     * 逐条勾选只会让人放弃填。
+     */
+    private fun showProviderEditor(existing: Provider?, onDone: () -> Unit = {}) {
+        val dialog = android.app.Dialog(this, android.R.style.Theme_Translucent_NoTitleBar)
+        val scrim = Ui.column(this)
+        scrim.setBackgroundColor(0x660B111F)
+        scrim.gravity = android.view.Gravity.BOTTOM
+
+        val card = Ui.column(this)
+        card.background = Ui.solidRadii(this, Ui.CARD, intArrayOf(dp(22), dp(22), 0, 0))
+        card.setPadding(dp(18), dp(16), dp(18), dp(18))
+
+        val head = Ui.row(this)
+        head.addView(Ui.text(this, if (existing == null) "添加通道" else "编辑通道", 17f, Ui.INK, true),
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        head.addView(Ui.text(this, "关闭", 13f, Ui.INK3).apply {
+            setPadding(dp(10), dp(6), dp(2), dp(6))
+            setOnClickListener { dialog.dismiss() }
+        })
+        card.addView(head)
+
+        card.addView(Ui.text(this,
+            "填一个 OpenAI 兼容接口。地址填到域名（可带 /v1），路径默认 /v1/chat/completions；" +
+                "本机 ollama 地址填 http://127.0.0.1:11434，Key 留空即可。" +
+                "「能看图」默认关——多数自定义模型是纯文本，开着发图会直接被上游拒。",
+            11.5f, Ui.INK3).apply {
+            setLineSpacing(dp(3).toFloat(), 1f)
+            setPadding(0, dp(6), 0, dp(10))
+        })
+
+        fun field(value: String, hint: String, multiline: Boolean = false, password: Boolean = false) =
+            EditText(this).apply {
+                textSize = 13.5f
+                setText(value)
+                this.hint = hint
+                setSingleLine(!multiline)
+                if (multiline) minLines = 4
+                if (password) {
+                    inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                        android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+                }
+                setTextColor(Ui.INK)
+                setHintTextColor(Ui.INK4)
+                background = Ui.solid(this@MainActivity, Ui.SOFT, 12, Ui.LINE, 1)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+            }
+
+        fun label(text: String) = Ui.text(this, text, 11f, Ui.INK3, true).apply {
+            setPadding(dp(2), dp(8), 0, dp(4))
+        }
+
+        val labelIn = field(existing?.label ?: "", "给它起个名，比如「天翼」「本机 ollama」")
+        val baseIn = field(existing?.baseUrl ?: "", "https://api.deepseek.com")
+        val pathIn = field(existing?.path ?: Provider.DEFAULT_PATH, Provider.DEFAULT_PATH)
+        // key 一律不回显：输入框里放密文只会让人以为「已经填对了」，改一个字又把整串覆盖
+        val keyIn = field("", if (existing == null) "sk-…（本机服务可留空）" else "留空 = 不改原来的 key", password = true)
+        val modelsIn = field(
+            ProviderLines.format(existing?.models ?: emptyList()),
+            "一行一个：deepseek-chat\n带窗口：deepseek-reasoner|64K", multiline = true
+        )
+
+        // 默认**关**：自定义通道里绝大多数是纯文本模型（Xing4.1、deepseek-chat 都是），
+        // 默认打开的话，用户一贴图就是一次注定 400 的请求，错得还很隐蔽。
+        var visionOn = existing?.models?.firstOrNull()?.vision ?: false
+        val visionRow = Ui.row(this)
+        visionRow.setPadding(dp(12), dp(11), dp(12), dp(11))
+        visionRow.background = Ui.solid(this, Ui.SOFT, 12, Ui.LINE, 1)
+        val visionText = Ui.text(this,
+            if (visionOn) "这个通道的模型能看图（关掉后图片只存不发）"
+            else "看不了图：图片只存不发。模型真能看图再打开",
+            12f, Ui.INK2)
+        visionRow.addView(visionText, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        visionRow.addView(Ui.text(this, if (visionOn) "开" else "关", 12f,
+            if (visionOn) Ui.BRAND else Ui.INK3, true))
+        visionRow.setOnClickListener {
+            visionOn = !visionOn
+            visionText.text = if (visionOn) "这个通道的模型能看图（关掉后图片只存不发）"
+            else "看不了图：图片只存不发。模型真能看图再打开"
+            (visionRow.getChildAt(1) as android.widget.TextView).apply {
+                text = if (visionOn) "开" else "关"
+                setTextColor(if (visionOn) Ui.BRAND else Ui.INK3)
+            }
+        }
+
+        // 用表单里的当前值拼一个 Provider，供「拉取模型」「测试连接」「保存」共用同一份解释。
+        // 必须声明在这三者之前：Kotlin 的局部函数按顺序解析，放在后面会直接编不过。
+        fun draft(): Provider {
+            val key = keyIn.text.toString().trim()
+            val keepsKey = existing != null && ProviderStore.hasKey(this, existing.id)
+            return Provider(
+                id = existing?.id ?: nextProviderId(),
+                label = labelIn.text.toString().trim().ifBlank { "新通道" },
+                baseUrl = baseIn.text.toString().trim(),
+                path = pathIn.text.toString().trim().ifEmpty { Provider.DEFAULT_PATH },
+                // 有 key 就一定按 Bearer 带。之前写成「没存过 key 就当不需要凭证」，
+                // 于是新通道里填了 key 却没保存时，拉取/自检都是**不带凭证**发出去的，
+                // 回来一个 401——用户会以为 key 错了。
+                auth = if (key.isEmpty() && !keepsKey) ProviderAuth.None else ProviderAuth.Bearer,
+                models = ProviderLines.parse(modelsIn.text.toString())
+                    .map { it.copy(vision = visionOn) },
+            )
+        }
+
+        // 模型区块的标题行：「拉取模型」贴着标题放，而不是塞进底部按钮组——
+        // 它是「填这一格」的辅助，和「测试连接 / 保存」不是同一层决定
+        val modelsHead = Ui.row(this)
+        modelsHead.addView(label("模型（一行一个，窗口按 K token）"),
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        modelsHead.addView(Ui.text(this, "拉取模型", 11.5f, Ui.BRAND, true).apply {
+            setPadding(dp(12), dp(10), dp(2), dp(6))
+            setOnClickListener {
+                val p = draft()
+                if (!p.addressLooksValid()) {
+                    toast("地址要以 http:// 或 https:// 开头")
+                    return@setOnClickListener
+                }
+                toast("正在向 ${p.label} 拉模型清单…")
+                AgentHost.fetchProviderModels(p, keyIn.text.toString().trim()) { res ->
+                    when (res) {
+                        is ModelCatalog.Result.Fail -> Dlg.alert(this@MainActivity) {
+                            title = "拉取模型失败"
+                            message = res.message + "\n\n已经手填的内容不会动，可以继续用。"
+                            positive = "知道了"
+                        }
+                        is ModelCatalog.Result.Ok -> {
+                            if (res.models.isEmpty()) {
+                                Dlg.alert(this@MainActivity) {
+                                    title = "对方回了个空清单"
+                                    message = "接口通了，但一个模型都没返回。多半是这把 key 没开通模型，" +
+                                        "或者这个地址不是模型网关。可以先手填模型名。"
+                                    positive = "知道了"
+                                }
+                            } else {
+                                showProviderModelPick(res.models, modelsIn)
+                            }
+                        }
+                    }
+                }
+            }
+        })
+
+        val body = Ui.column(this)
+        body.addView(label("名称")); body.addView(labelIn, Ui.margin(this, bottom = 6))
+        body.addView(label("地址")); body.addView(baseIn, Ui.margin(this, bottom = 6))
+        body.addView(label("路径")); body.addView(pathIn, Ui.margin(this, bottom = 6))
+        body.addView(label("API Key")); body.addView(keyIn, Ui.margin(this, bottom = 6))
+        body.addView(modelsHead)
+        body.addView(modelsIn, Ui.margin(this, bottom = 6))
+        body.addView(visionRow, Ui.margin(this, bottom = 14))
+
+        val scroll = android.widget.ScrollView(this).apply { overScrollMode = View.OVER_SCROLL_NEVER }
+        scroll.addView(body)
+        card.addView(scroll, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            (resources.displayMetrics.heightPixels * 0.46f).toInt()
+        ))
+
+        val actions = Ui.row(this)
+        actions.addView(Ui.text(this, "测试连接", 13f, Ui.INK2, true).apply {
+            gravity = android.view.Gravity.CENTER
+            setPadding(0, dp(12), 0, dp(12))
+            background = Ui.solid(this@MainActivity, Ui.SOFT, 14, Ui.LINE, 1)
+            setOnClickListener {
+                val p = draft()
+                if (!p.addressLooksValid()) { toast("地址要以 http:// 或 https:// 开头"); return@setOnClickListener }
+                if (p.models.isEmpty()) { toast("先填至少一个模型 id"); return@setOnClickListener }
+                toast("正在连 ${p.label}…")
+                AgentHost.testProvider(p, keyIn.text.toString().trim()) { report ->
+                    Dlg.alert(this@MainActivity) {
+                        title = "通道自检"
+                        message = report
+                        positive = "知道了"
+                    }
+                }
+            }
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(10) })
+
+        actions.addView(Ui.text(this, "保存", 13f, Color.WHITE, true).apply {
+            gravity = android.view.Gravity.CENTER
+            setPadding(0, dp(12), 0, dp(12))
+            background = Ui.solid(this@MainActivity, Ui.BRAND, 14)
+            setOnClickListener {
+                val p = draft()
+                if (!p.addressLooksValid()) { toast("地址要以 http:// 或 https:// 开头"); return@setOnClickListener }
+                if (p.models.isEmpty()) { toast("先填至少一个模型 id（一行一个）"); return@setOnClickListener }
+                val key = keyIn.text.toString().trim()
+                AgentHost.saveProvider(p, if (key.isEmpty()) null else key)
+                // 新建通道后直接选第一个模型：用户加通道就是为了用它
+                if (existing == null) AgentHost.firstModelOf(p.id)?.let { AgentHost.setModel(it.key()) }
+                chat?.setModel(AgentHost.selection())
+                dialog.dismiss()
+                toast("已保存 ${p.label}" + (if (CompactionPolicy.tooSmall(p.models.first().contextTokens))
+                    "，窗口偏小，长任务会压得比较勤" else ""))
+                onDone()
+            }
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        card.addView(actions)
+
+        if (existing != null) {
+            card.addView(Ui.text(this, "删除这条通道", 12.5f, Ui.WARN).apply {
+                gravity = android.view.Gravity.CENTER
+                setPadding(0, dp(12), 0, dp(4))
+                setOnClickListener {
+                    Dlg.alert(this@MainActivity) {
+                        title = "删除「${existing.label}」"
+                        message = "会一起删掉存着的 API Key。当前用它跑着的任务不会被打断，但之后就没这个选项了。"
+                        danger = true
+                        positive = "删除"
+                        onPositive = {
+                            AgentHost.deleteProvider(existing.id)
+                            chat?.setModel(AgentHost.selection())
+                            dialog.dismiss()
+                            toast("已删除 ${existing.label}")
+                            onDone()
+                        }
+                        negative = "取消"
+                    }
+                }
+            })
+        }
+
+        scrim.addView(card, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        scrim.setOnClickListener { dialog.dismiss() }
+        card.setOnClickListener { }
+        dialog.setContentView(scrim)
+        dialog.window?.apply {
+            setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+            setGravity(android.view.Gravity.BOTTOM)
+            setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            // 键盘弹起来时不要让整张卡片被顶到看不见：软键盘模式跟随，底部留出空间
+            setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        }
+        dialog.show()
+    }
+
+    /**
+     * 拉回来的模型清单：单列勾选，确认后写回模型文本框。
+     *
+     * 为什么不直接全量替换文本框：用户手填的 `|64K` 是**能力标注**，服务端的 `/models`
+     * 只回 id；全量替换等于每拉一次就把窗口抹回默认值，压缩阈值跟着错，而且没有任何提示。
+     * 所以同 id 沿用旧标注，「手填了但服务端没列出来」的那些原样留在尾部
+     * （规则都在 [ModelCatalog.merge] 里，harness 钉着）。
+     */
+    private fun showProviderModelPick(server: List<ProviderModel>, target: EditText) {
+        val dialog = android.app.Dialog(this, android.R.style.Theme_Translucent_NoTitleBar)
+        val scrim = Ui.column(this)
+        scrim.setBackgroundColor(0x660B111F)
+        scrim.gravity = android.view.Gravity.BOTTOM
+
+        val card = Ui.column(this)
+        card.background = Ui.solidRadii(this, Ui.CARD, intArrayOf(dp(22), dp(22), 0, 0))
+        card.setPadding(dp(18), dp(16), dp(18), dp(18))
+
+        val current = ProviderLines.parse(target.text.toString())
+        val serverIds = server.map { it.id }.toSet()
+        // 预勾选：已经手填过的那些。用户点「拉取」是想补全，不是想从头选一遍。
+        val picked = LinkedHashSet(current.map { it.id })
+        val extras = current.count { it.id !in serverIds }
+
+        val head = Ui.row(this)
+        head.addView(Ui.text(this, "拉到的模型（${server.size}）", 17f, Ui.INK, true),
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        head.addView(Ui.text(this, "关闭", 13f, Ui.INK3).apply {
+            setPadding(dp(10), dp(6), dp(2), dp(6))
+            setOnClickListener { dialog.dismiss() }
+        })
+        card.addView(head)
+        card.addView(Ui.text(this,
+            "勾上的会按这个顺序写进模型清单，同名模型的窗口标注（|64K）沿用原来的。" +
+                (if (extras > 0) "手填的 $extras 个这次没在服务端出现，会原样保留。" else ""),
+            11.5f, Ui.INK3).apply {
+            setLineSpacing(dp(3).toFloat(), 1f)
+            setPadding(0, dp(6), 0, dp(10))
+        })
+
+        val holder = Ui.column(this)
+        val scroll = android.widget.ScrollView(this).apply {
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addView(holder)
+        }
+
+        lateinit var confirm: android.widget.TextView
+        fun paintCount() {
+            confirm.text = if (picked.isEmpty()) "至少勾一个" else "写入这 ${picked.size} 个"
+            confirm.setTextColor(if (picked.isEmpty()) Ui.INK4 else Color.WHITE)
+        }
+
+        for (m in server) {
+            val on = m.id in picked
+            val row = Ui.row(this)
+            row.setPadding(dp(12), dp(9), dp(12), dp(9))
+            row.background = Ui.solid(this, if (on) Ui.BRAND_BG else Ui.CARD, 12,
+                if (on) Ui.BRAND_BG else Ui.LINE, 1)
+            // 方框用字符而不是自绘控件：60 多行里塞 60 个 CheckBox，滚动会明显卡
+            val box = Ui.text(this, if (on) "☑" else "☐", 15f,
+                if (on) Ui.BRAND else Ui.INK4, true)
+            box.setPadding(0, 0, dp(10), 0)
+            row.addView(box)
+            val col = Ui.column(this)
+            col.addView(Ui.text(this, m.id, 13f, Ui.INK))
+            // 服务端给的显示名/说明只在这里露一眼：回填格式只有 id，写不回文本里
+            val sub = listOf(m.label, m.note).filter { it.isNotBlank() }.joinToString(" · ")
+            if (sub.isNotEmpty()) {
+                col.addView(Ui.text(this, sub, 11f, Ui.INK3).apply {
+                    maxLines = 2
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    setPadding(0, dp(2), 0, 0)
+                })
+            }
+            row.addView(col, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            row.setOnClickListener {
+                val nowOn = if (m.id in picked) {
+                    picked.remove(m.id)
+                    false
+                } else {
+                    picked.add(m.id)
+                    true
+                }
+                box.text = if (nowOn) "☑" else "☐"
+                box.setTextColor(if (nowOn) Ui.BRAND else Ui.INK4)
+                row.background = Ui.solid(this, if (nowOn) Ui.BRAND_BG else Ui.CARD, 12,
+                    if (nowOn) Ui.BRAND_BG else Ui.LINE, 1)
+                paintCount()
+            }
+            holder.addView(row, Ui.margin(this, bottom = 6))
+        }
+
+        card.addView(scroll, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            (resources.displayMetrics.heightPixels * 0.46f).toInt()
+        ))
+
+        val actions = Ui.row(this)
+        actions.addView(Ui.text(this, "取消", 13f, Ui.INK2, true).apply {
+            gravity = android.view.Gravity.CENTER
+            setPadding(0, dp(12), 0, dp(12))
+            background = Ui.solid(this@MainActivity, Ui.SOFT, 14, Ui.LINE, 1)
+            setOnClickListener { dialog.dismiss() }
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(10) })
+
+        confirm = Ui.text(this, "", 13f, Color.WHITE, true).apply {
+            gravity = android.view.Gravity.CENTER
+            setPadding(0, dp(12), 0, dp(12))
+            background = Ui.solid(this@MainActivity, Ui.BRAND, 14)
+            setOnClickListener {
+                if (picked.isEmpty()) {
+                    toast("至少要勾一个模型")
+                    return@setOnClickListener
+                }
+                // 顺序按服务端给的顺序，不按点击顺序：上游列表通常按推荐度排，
+                // 用户勾完想要的顺序和界面顺序不一致只会更乱
+                val merged = ModelCatalog.merge(server.filter { it.id in picked }, current, serverIds)
+                target.setText(ProviderLines.format(merged))
+                dialog.dismiss()
+                toast("已写入 ${merged.size} 个模型，记得点「保存」")
+            }
+        }
+        paintCount()
+        actions.addView(confirm, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        card.addView(actions, Ui.margin(this, top = 10))
+
+        scrim.addView(card, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        scrim.setOnClickListener { dialog.dismiss() }
+        card.setOnClickListener { }
+        dialog.setContentView(scrim)
+        dialog.window?.apply {
+            setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+            setGravity(android.view.Gravity.BOTTOM)
+            setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        }
+        dialog.show()
+    }
+
+    /** 生成一个不撞车的通道 id（不进界面，只进存储）。 */
+    private fun nextProviderId(): String {
+        val used = AgentHost.providers().map { it.id }.toHashSet()
+        var n = 1
+        while (used.contains("p$n")) n++
+        return "p$n"
     }
 
     // ---------------------------------------------------------------- 思考深度
@@ -3009,6 +5369,32 @@ class MainActivity : Activity(), AgentHost.Listener {
             setPadding(0, dp(6), 0, dp(12))
         })
 
+        // 别名表：同一个东西你换个说法（老月 / 月溯）时，靠它把两边接上。
+        // 没有别名表也能用（只是按字面匹配），所以入口做得很轻：点一下建模板，不占版面。
+        val aliasFile = java.io.File(AgentHost.workDir(), Memory.ALIAS_FILE)
+        card.addView(Ui.text(this,
+            if (aliasFile.isFile) "别名表 aliases.md 生效中 · 点这里看怎么改"
+            else "同一个东西叫法不一样？点这里建别名表（老月 = 月溯）",
+            11.5f, Ui.INK3).apply {
+            setPadding(0, 0, 0, dp(10))
+            setOnClickListener {
+                if (aliasFile.isFile) {
+                    toast("在工作台里打开 aliases.md 就能改")
+                } else {
+                    runCatching {
+                        aliasFile.parentFile?.mkdirs()
+                        aliasFile.writeText(
+                            "# 别名表：一行一条，左边是你平时说的，右边是记忆里写的（多个用顿号）\n" +
+                                "# 只写确定是同一个东西的：老月 = 月溯\n" +
+                                "# 名字像但其实是两回事的别写（小豆和豆包是两个应用）\n",
+                            Charsets.UTF_8,
+                        )
+                    }.onSuccess { toast("已建 aliases.md，在工作台里改") }
+                        .onFailure { toast("建不了：${it.message}") }
+                }
+            }
+        })
+
         // ---- 总开关
         val master = Ui.row(this)
         master.setPadding(dp(13), dp(12), dp(13), dp(12))
@@ -3026,10 +5412,38 @@ class MainActivity : Activity(), AgentHost.Listener {
         }
         card.addView(master, Ui.margin(this, bottom = 10))
 
-        // ---- 条数
+        // ---- 条数（攒到 REVIEW_AT 行时提醒整理；过时条目给出清理入口）
         if (entries.isNotEmpty()) {
-            card.addView(Ui.text(this, "共 ${entries.size} 条 · 最新在上 · 单条上限 ${Memory.MAX_ENTRY_CHARS} 字",
-                10.5f, Ui.INK3).apply { setPadding(dp(3), 0, 0, dp(8)) })
+            val outdated = entries.count {
+                it.substringAfter(" · ", it).startsWith(Memory.OUTDATED)
+            }
+            val tip = buildString {
+                append("共 ${entries.size} 条 · 最新在上 · 单条上限 ${Memory.MAX_ENTRY_CHARS} 字")
+                if (outdated > 0) append(" · 过时 $outdated")
+                if (entries.size >= Memory.REVIEW_AT) append(" · 该整理了")
+            }
+            card.addView(Ui.text(this, tip, 10.5f, Ui.INK3).apply { setPadding(dp(3), 0, 0, dp(8)) })
+            if (outdated > 0) {
+                card.addView(Ui.text(this, "清理已过时 ›", 12.5f, Ui.WARN, true).apply {
+                    setPadding(dp(3), 0, 0, dp(8))
+                    setOnClickListener {
+                        Dlg.alert(this@MainActivity) {
+                            title = "删掉 $outdated 条过时记忆？"
+                            message = "被新记录取代的旧条目，留着只会占上下文预算。这步不能撤销。"
+                            danger = true
+                            positive = "清理"
+                            onPositive = {
+                                val n = Memory.removeOutdated(AgentHost.workDir())
+                                toast("清掉了 $n 条")
+                                if (settingsShowing) refreshSettings()
+                                dialog.dismiss()
+                                showMemory()
+                            }
+                            negative = "算了"
+                        }
+                    }
+                })
+            }
         }
 
         // ---- 清单
@@ -3039,9 +5453,12 @@ class MainActivity : Activity(), AgentHost.Listener {
             row.setPadding(dp(13), dp(10), dp(6), dp(10))
             row.background = Ui.solid(this, Ui.CARD, 14, Ui.LINE, 1)
 
+            val isOutdated = line.substringAfter(" · ", line).startsWith(Memory.OUTDATED)
+            if (isOutdated) row.alpha = 0.62f
+
             val textBox = Ui.column(this)
             val stamp = line.removePrefix("- ").substringBefore(" · ")
-            val bodyText = line.substringAfter(" · ", line)
+            val bodyText = line.substringAfter(" · ", line).removePrefix(Memory.OUTDATED)
             if (stamp.length in 8..10 && stamp.count { it == '-' } == 2) {
                 textBox.addView(Ui.text(this, stamp, 10f, Ui.INK3).apply {
                     setPadding(0, 0, 0, dp(3))
@@ -3051,6 +5468,19 @@ class MainActivity : Activity(), AgentHost.Listener {
                 setLineSpacing(dp(3).toFloat(), 1f)
             })
             row.addView(textBox, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+            if (isOutdated) {
+                row.addView(Ui.text(this, "恢复", 12.5f, Ui.BRAND, true).apply {
+                    setPadding(dp(12), dp(10), dp(12), dp(10))
+                    setOnClickListener {
+                        Memory.unmarkOutdated(AgentHost.workDir(), line)
+                        toast("已恢复，下轮请求会带上它")
+                        if (settingsShowing) refreshSettings()
+                        dialog.dismiss()
+                        showMemory()
+                    }
+                })
+            }
 
             // 删除入口做常驻的：左滑在透明浮层里手感差，而且没人会去试
             row.addView(Ui.text(this, "删", 12.5f, Ui.WARN, true).apply {
@@ -3518,6 +5948,35 @@ class MainActivity : Activity(), AgentHost.Listener {
     }
 
     private fun dp(value: Int): Int = Ui.dp(this, value)
+
+    /**
+     * 简报任务卡还在不在。
+     *
+     * 用户可以在「定时任务」里把这张卡删掉——那之后开关状态就不作数了，
+     * 所以设置页的有效值以任务卡为准，而不是只看那个布尔值。
+     */
+    private fun briefTaskAlive(): Boolean =
+        runCatching { TaskScheduler.store(this).get(Briefing.TASK_ID)?.enabled == true }
+            .getOrDefault(false)
+
+    /** 简报任务卡上的时间（用户在定时任务里改过，就以卡上的为准）。 */
+    private fun briefTaskTime(): String =
+        runCatching { TaskScheduler.store(this).get(Briefing.TASK_ID)?.time }
+            .getOrNull()?.takeIf { it.isNotBlank() } ?: Briefing.DEFAULT_TIME
+
+    /** 每早简报开关：开就建/启用任务卡，关就停用（顺带撤闹钟）。 */
+    private fun toggleBriefing() {
+        val on = !briefTaskAlive()
+        if (runCatching { BriefingRunner.sync(this, on) }.isFailure) {
+            toast("设置失败，看看工作目录还在不在")
+            return
+        }
+        settings.briefOn = on
+        toast(
+            if (on) "每天 ${Briefing.DEFAULT_TIME} 看一眼待办和热榜，有值得说的才提醒你（时间可在定时任务里改）"
+            else "已关，不再推简报"
+        )
+    }
 
     private fun toast(message: String) {
         Toast.makeText(this, message, Toast.LENGTH_SHORT).show()

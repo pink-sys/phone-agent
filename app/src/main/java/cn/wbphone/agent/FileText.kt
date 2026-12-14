@@ -34,7 +34,7 @@ object FileText {
         "yml", "yaml", "toml", "ini", "conf", "properties", "gradle", "vue", "dart",
     )
 
-    /** 按文件名路由："text" / "docx" / "pptx" / "xlsx" / "pdf" / "unsupported"。 */
+    /** 按文件名路由："text" / "docx" / "pptx" / "xlsx" / "pdf" / "zip" / "unsupported"。 */
     fun route(name: String): String {
         val ext = name.substringAfterLast('.', "").lowercase()
         return when (ext) {
@@ -42,6 +42,7 @@ object FileText {
             "docx" -> "docx"
             "pptx" -> "pptx"
             "xlsx" -> "xlsx"
+            "zip" -> "zip"
             in TEXT_EXT -> "text"
             else -> "unsupported"
         }
@@ -62,8 +63,12 @@ object FileText {
             "pptx" -> Extracted(kind, cap(office(name, OfficeText.pptxToMarkdown(file))))
             "xlsx" -> Extracted(kind, cap(spreadsheet(name, OfficeText.xlsxToMarkdown(file))))
             "pdf" -> Extracted(kind, "")   // 正文由 Android 侧渲染，这里不给文字
+            // zip 只列条目清单（跟产物预览同一条 OfficeText 路），模型看到清单就知道
+            // 包里有什么；包内单个文件的正文让用户解压后单独发——20MB 上限里
+            // 塞正文会把清单挤没，也容易被当垃圾灌满上下文。
+            "zip" -> Extracted(kind, cap(archive(name, OfficeText.zipToMarkdown(file))))
             else -> Extracted(kind, "这个格式（${name.substringAfterLast('.', "?")}）暂时读不了，" +
-                "支持 md/txt/代码/docx/pptx/xlsx/pdf")
+                "支持 md/txt/代码/docx/pptx/xlsx/pdf/zip")
         }
     }
 
@@ -84,6 +89,17 @@ object FileText {
                 "请用户另存为 CSV 或截图发来。"
         }
         return "【文件 $name】\n$body"
+    }
+
+    /** zip 抽取失败（打不开/不是压缩包）给一句人话，别让模型收到空串。 */
+    private fun archive(name: String, md: String): String {
+        val body = md.trim()
+        if (body.isEmpty() || body.endsWith("打不开这个压缩包。")) {
+            return "文件 $name 打不开或不是有效的压缩包。"
+        }
+        // 只列条目清单；存放位置和解压指引由调用方附加（zip 已落工作台，模型自己解）
+        return "【文件 $name】压缩包条目清单：\n" +
+            body.substringAfter("\n\n")
     }
 
     /** 超长截断，注明只取了多少，模型转述时能说清楚。 */

@@ -24,14 +24,20 @@ object PhoneLease {
 
     private val lock = Any()
 
-    /** 当前持有者（会话 id）。null = 手机空闲。 */
+    /** 物理屏当前持有者（会话 id）。null = 手机空闲。 */
     private var owner: String? = null
 
-    /** 谁拿着手机；空闲返回 null。 */
+    /** 后台虚拟屏的持有者。与物理屏互不阻塞——不打扰模式的意义就在这。 */
+    private var bgOwner: String? = null
+
+    /** 谁拿着物理屏；空闲返回 null。 */
     fun holder(): String? = synchronized(lock) { owner }
 
+    /** 谁拿着后台屏；空闲返回 null。 */
+    fun backgroundHolder(): String? = synchronized(lock) { bgOwner }
+
     /**
-     * 试着把手机判给 [id]。
+     * 试着把物理屏判给 [id]。
      *
      * 空 id 直接放行：那是纯 JVM 测试或没有会话身份的调用方，
      * 强行收租只会让测试之间互相干扰。
@@ -50,16 +56,44 @@ object PhoneLease {
         }
     }
 
-    /** 交还租约。只有持有者本人能交还，别人的 release 不会误放掉正在跑的会话。 */
+    /** 试着把后台屏判给 [id]。同一块后台屏一次只跑一个任务（drain 串行保证）。 */
+    fun tryAcquireBackground(id: String): Boolean {
+        if (id.isEmpty()) return true
+        synchronized(lock) {
+            if (bgOwner == null || bgOwner == id) {
+                bgOwner = id
+                return true
+            }
+            return false
+        }
+    }
+
+    /**
+     * 交还租约。两个槽都查一遍——收尾路径（askScheduled 的 finally、超时兜底）
+     * 只知道会话 id，不该关心自己当初抢的是哪块屏；id 里带 background: 前缀
+     * 的只会落在后台槽，互不误伤。只有持有者本人能交还。
+     */
     fun release(id: String) {
         if (id.isEmpty()) return
         synchronized(lock) {
             if (owner == id) owner = null
+            if (bgOwner == id) bgOwner = null
+        }
+    }
+
+    /** 只交还后台槽。后台路径用它，读代码时一眼分清这块屏是谁的。 */
+    fun releaseBackground(id: String) {
+        if (id.isEmpty()) return
+        synchronized(lock) {
+            if (bgOwner == id) bgOwner = null
         }
     }
 
     /** 测试用：把租约恢复成空闲。 */
     fun reset() {
-        synchronized(lock) { owner = null }
+        synchronized(lock) {
+            owner = null
+            bgOwner = null
+        }
     }
 }

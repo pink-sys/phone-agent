@@ -14,14 +14,19 @@ import android.widget.ScrollView
 import android.widget.TextView
 
 /**
- * 首次使用的两步引导：登录 → 给权限。
+ * 首次使用的两步引导：给通道（登录 / 自己的 API）→ 给权限。
  *
  * 只在第一次出现（[AgentSettings.onboardingDone]），之后每次打开直接进对话页。
  * 每一步只放一个主按钮，避免上一版那种"一屏四张卡、每张都有三四个按钮"的场面。
+ *
+ * 第一步是**两条并列的路**：登录 WorkBuddy（按倍率计费、账号即用），
+ * 或者填自己的 OpenAI 兼容接口（自己的 key、自己付账）。后者不需要登录，
+ * 所以它不能只是「登录页下面的小字」——那等于告诉用户「你只有一条路」。
  */
 class OnboardingUi(
     private val act: Activity,
     private val onLogin: () -> Unit,
+    private val onUseOwnApi: () -> Unit,
     private val onOpenAccessibility: () -> Unit,
     private val onOpenAppInfo: () -> Unit,
     private val onAllowBackground: () -> Unit,
@@ -108,8 +113,8 @@ class OnboardingUi(
     // ------------------------------------------------------------ 第一步
 
     private fun buildLogin() {
-        body.addView(title("先登录你的\nWorkBuddy 账号"))
-        body.addView(sub("之后你说的话、它做的每一步，都走你自己的额度。\n不经过任何第三方服务器。"))
+        body.addView(title("先说清楚\n用谁的模型"))
+        body.addView(sub("两条路，选一条就行：\n登录 WorkBuddy，额度走你的账号；或者填自己的 API，用你自己的 key。"))
 
         val card = Ui.column(act).apply {
             setPadding(dp(22), dp(22), dp(22), dp(22))
@@ -170,6 +175,13 @@ class OnboardingUi(
             gravity = Gravity.CENTER
             setPadding(0, dp(14), 0, 0)
         }, Ui.margin(act))
+
+        // 第二条路：不登录，直接填自己的 API。做成跟主按钮同级的文字按钮，
+        // 不是「更多选项」里的折叠项——藏起来等于没有。
+        val own = Ui.row(act, Gravity.CENTER)
+        own.setPadding(0, dp(6), 0, 0)
+        own.addView(Ui.textButton(act, "用自己的 API（不登录）", size = 13f) { onUseOwnApi() })
+        footer.addView(own)
     }
 
     fun setLoginWaiting(waiting: Boolean) {

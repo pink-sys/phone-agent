@@ -2,6 +2,7 @@ package cn.wbphone.agent
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.app.KeyguardManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -118,6 +119,168 @@ class PhoneAccessibilityService : AccessibilityService(), DeviceApi {
             if (Build.VERSION.SDK_INT < 33) runCatching { rootInActiveWindow?.recycle() }
         }
     }
+
+    /**
+     * 按 displayId 读屏——前台走 [readScreen]（只认默认屏），虚拟屏走这里。
+     *
+     * 为什么不能用 [getWindows]：它只返回默认屏的窗口，按 displayId 过滤永远得到空集。
+     * 跨屏读屏只有 [getWindowsOnAllDisplays]（API 30+，返回 displayId → 窗口列表）。
+     * 这条也是「Android 11+ 才有完整后台读屏」的真正原因。
+     *
+     * 返回形状与 [readScreen] 完全一致（{ok, screen, tree}），所以
+     * [ScreenOutline.render] 与给模型看的编号大纲在两块屏上是同一条路。
+     */
+    fun dumpDisplay(displayId: Int): JSONObject {
+        if (Build.VERSION.SDK_INT < 30) {
+            return fail("跨屏读屏需要 Android 11+", "UNSUPPORTED")
+        }
+        val budget = intArrayOf(MAX_NODES)
+        val windows = JSONArray()
+        var windowCount = 0
+        var nodes = 0
+        var firstPkg = ""
+        try {
+            val all = getWindowsOnAllDisplays() ?: return fail("系统没给窗口列表", "NO_WINDOWS")
+            val list = all.get(displayId).orEmpty()
+            windowCount = list.size
+            for (w in list) {
+                val type = w.type
+                if (type != android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION &&
+                    type != android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD
+                ) continue
+                val root = runCatching { w.root }.getOrNull() ?: continue
+                val tree = dumpNode(root, 0, budget)
+                if (tree != null) {
+                    val pkg = root.packageName?.toString() ?: ""
+                    if (firstPkg.isEmpty() &&
+                        type == android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION
+                    ) firstPkg = pkg
+                    windows.put(
+                        JSONObject().put("role", "window").put("package", pkg)
+                            .put("children", JSONArray().put(tree))
+                    )
+                    nodes += countNodes(tree)
+                }
+                if (Build.VERSION.SDK_INT < 33) runCatching { root.recycle() }
+            }
+        } catch (e: Exception) {
+            return fail("按屏读屏失败：${e.message}", "DUMP_FAILED")
+        }
+        val tree = if (windows.length() == 1) {
+            windows.getJSONObject(0).optJSONArray("children")?.optJSONObject(0) ?: JSONObject()
+        } else {
+            JSONObject().put("role", "MultiWindow").put("children", windows)
+        }
+        return JSONObject()
+            .put("ok", true)
+            .put("displayId", displayId)
+            .put("displays", getWindowsOnAllDisplays()?.size() ?: 0)
+            .put("windows", windowCount)
+            .put("nodes", nodes)
+            .put(
+                "screen", JSONObject()
+                    .put("width", BackgroundDisplay.WIDTH)
+                    .put("height", BackgroundDisplay.HEIGHT)
+                    .put("package", firstPkg)
+            )
+            .put("tree", tree)
+    }
+
+    private fun countNodes(node: JSONObject): Int {
+        var n = 1
+        val kids = node.optJSONArray("children") ?: return n
+        for (i in 0 until kids.length()) n += countNodes(kids.getJSONObject(i))
+        return n
+    }
+
+    /**
+     * 只查某包在某屏上有没有窗口，不 dump 树——供 BackgroundDevice 判断
+     * “界面被系统路由走了”：虚拟屏 0 窗口时，目标包的窗口若在主屏（displayId 0）
+     * 上，就是 vivo 的 singleTask 路由，不是应用没起上来。
+     * getWindowsOnAllDisplays 是 API 30+，以下直接返回 false；
+     * 调用方只在 dumpDisplay 已成功的分支里调，本来就已经是 30+。
+     */
+    fun packageOnDisplay(pkg: String, displayId: Int): Boolean {
+        if (Build.VERSION.SDK_INT < 30) return false
+        val all = getWindowsOnAllDisplays() ?: return false
+        for (w in all.get(displayId).orEmpty()) {
+            if (w.type != android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION) continue
+            val root = runCatching { w.root }.getOrNull() ?: continue
+            val rootPkg = root.packageName?.toString() ?: ""
+            if (Build.VERSION.SDK_INT < 33) runCatching { root.recycle() }
+            if (rootPkg == pkg) return true
+        }
+        return false
+    }
+
+    /**
+     * 往虚拟屏的输入框里写字（displayId 定位）。中文靠 ACTION_SET_TEXT 才进得去——
+     * shell 的 `input text` 走按键事件，非 ASCII 直接丢字。
+     *
+     * 找节点：优先「聚焦且可编辑」，退而求其次该屏唯一可编辑的节点。
+     * 写完回读验证——ACTION_SET_TEXT 的返回值不可信，这条教训前台已经踩过。
+     */
+    fun setTextOnDisplay(displayId: Int, text: String): JSONObject {
+        if (Build.VERSION.SDK_INT < 30) {
+            return fail("跨屏操作需要 Android 11+", "UNSUPPORTED")
+        }
+        var focused: AccessibilityNodeInfo? = null
+        var editable: AccessibilityNodeInfo? = null
+        var editableCount = 0
+        try {
+            val list = getWindowsOnAllDisplays()?.get(displayId).orEmpty()
+            for (w in list) {
+                if (w.type != android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION) continue
+                val root = runCatching { w.root }.getOrNull() ?: continue
+                findEditable(root, 0)?.let {
+                    editableCount++
+                    if (it.isFocused && focused == null) focused = it else if (editable == null) editable = it
+                }
+                if (Build.VERSION.SDK_INT < 33) runCatching { root.recycle() }
+            }
+        } catch (e: Exception) {
+            return fail("找输入框失败：${e.message}", "DUMP_FAILED")
+        }
+        val target = focused ?: editable
+            ?: return fail("虚拟屏上没找到可输入的框（可能页面不对，或输入框还没被点聚焦）", "NO_EDITABLE")
+        val args = Bundle().apply {
+            putCharSequence(
+                AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text
+            )
+        }
+        val done = runCatching { target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args) }
+            .getOrDefault(false)
+        Thread.sleep(VERIFY_WAIT_MS)
+        val after = runCatching { target.text?.toString() ?: "" }.getOrDefault("")
+        if (!done || after != text) {
+            return fail(
+                "写入没生效（回读到「$after」）。这个输入框可能挡了无障碍写入，" +
+                    "先点按输入框聚焦再试一次；仍写不进去就如实告诉用户，退回前台输入。",
+                "SET_TEXT_FAILED",
+            )
+        }
+        return ok("wrote" to text, "focused" to (focused != null))
+    }
+
+    /** 找一棵树里第一个可编辑节点。找不到返回 null，找到不 recycle（调用方继续用）。 */
+    private fun findEditable(node: AccessibilityNodeInfo, depth: Int): AccessibilityNodeInfo? {
+        if (depth > MAX_DEPTH) return null
+        if (node.isEditable) return node
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            val hit = try {
+                findEditable(child, depth + 1)
+            } catch (e: Exception) {
+                null
+            }
+            if (hit != null) return hit
+            if (Build.VERSION.SDK_INT < 33 && hit == null) runCatching { child.recycle() }
+        }
+        return null
+    }
+
+    /** 按 displayId 截图：同一条管线（缩放 + 网格 + 坐标口径），只换屏幕。 */
+    fun probeShotDisplay(displayId: Int): JSONObject = shotOnDisplay(displayId, -1, -1, -1, -1)
 
     /** 读屏诊断日志：进 App 内日志，同时进 logcat（tag YueshuA11y），排查真机问题用。
      *  必须用 Log.i——vivo 的用户版会静默丢掉 Log.d/Log.v，用 d 等于没打。 */
@@ -332,8 +495,13 @@ class PhoneAccessibilityService : AccessibilityService(), DeviceApi {
         // 「微信里坐标点按很准、学习通里点不住」的根源：微信整棵树对无障碍隐藏，
         // 从来都走真手势，反而是准的。真手势（dispatchGesture 注入的触摸事件）
         // 和手指等价，2026-11-20 在学习通答题页实测：真手势一次选中，ACTION_CLICK 十几次无效。
+        //
+        // 微信同样跳过快捷通道（2026-11-23 真机复盘）：它的树现在半隐藏，无障碍能读到
+        // 几十个「幽灵节点」但和真实 UI 对不上——findClickable 在树上「找到」可点节点
+        // 直接 ACTION_CLICK，点的是别的层（点 tab 结果进了别的页面）。
+        // 微信一律真手势：和手指等价，按像素坐标落，不会飞。
         val webViewWindow = root != null && hasWebView(root, 0)
-        if (root != null && !webViewWindow) {
+        if (root != null && !webViewWindow && !isWechatForeground()) {
             val exact = findClickable(root, x, y)
             // 落点差几十像素、落在输入框边缘外面时，吸附到最近的输入框：
             // 模型估坐标的误差大多在 60px 内，这一步能把「点空了」变成「点上了」。
@@ -1039,7 +1207,15 @@ class PhoneAccessibilityService : AccessibilityService(), DeviceApi {
 
     // ---------------------------------------------------------------- 截图
 
-    override fun screenshot(x: Int, y: Int, w: Int, h: Int): JSONObject {
+    override fun screenshot(x: Int, y: Int, w: Int, h: Int): JSONObject =
+        shotOnDisplay(Display.DEFAULT_DISPLAY, x, y, w, h)
+
+    /**
+     * 指定屏幕的截图。[displayId] 传 [Display.DEFAULT_DISPLAY] 就是前台那条路，
+     * 传虚拟屏的 id 就是后台那条路——缩放、网格、originX 口径完全一致，
+     * 模型侧看不出区别。（原实现把 DEFAULT_DISPLAY 写死在调用里，虚拟屏截不了。）
+     */
+    private fun shotOnDisplay(displayId: Int, x: Int, y: Int, w: Int, h: Int): JSONObject {
         if (Build.VERSION.SDK_INT < 30) {
             return fail("Android 11 以下的无障碍接口不支持截图，请升级系统，或只用读屏与点按", "UNSUPPORTED")
         }
@@ -1049,7 +1225,7 @@ class PhoneAccessibilityService : AccessibilityService(), DeviceApi {
         mainHandler.post {
             try {
                 takeScreenshot(
-                    Display.DEFAULT_DISPLAY,
+                    displayId,
                     mainExecutor,
                     object : TakeScreenshotCallback {
                         override fun onSuccess(screenshot: ScreenshotResult) {
@@ -1267,6 +1443,14 @@ class PhoneAccessibilityService : AccessibilityService(), DeviceApi {
 
     override fun deviceLabel(): String =
         "${Build.BRAND} ${Build.MODEL} · Android ${Build.VERSION.RELEASE}"
+
+    /**
+     * 锁屏后台模式每次屏幕动作前都会问一次（见 PhoneToolbox.screenBlocked）。
+     * 拿不到 KeyguardManager 时按「没锁」返回：宁可放开、由工具的其它校验兜底，
+     * 也不要把所有会话的屏幕操作无故锁死。
+     */
+    override fun screenLocked(): Boolean =
+        (getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager)?.isKeyguardLocked ?: false
 
     /** 剪贴板去重：同一段文字短时间内只写一次（Android 10 后台读不了剪贴板，只能自己记账）。 */
     private var lastClipboardText = ""

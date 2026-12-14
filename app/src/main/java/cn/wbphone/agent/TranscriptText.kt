@@ -212,7 +212,13 @@ object TranscriptText {
         val inTok = e.optInt("in", 0)
         if (inTok > 0) {
             val hit = e.optInt("cacheHit", -1)
-            tail.add("输入 " + thousands(inTok) + " token" + if (hit > 0) "（缓存 $hit）" else "")
+            // 三态都摆出来：上游没报（-1）和真没命中（0）不是一个意思，排障时别让用户猜
+            val hitLabel = when {
+                hit > 0 -> "（缓存 ${thousands(hit)}）"
+                hit == 0 -> "（未命中）"
+                else -> "（缓存未知）"
+            }
+            tail.add("输入 " + thousands(inTok) + " token" + hitLabel)
         }
         val outTok = e.optInt("out", 0)
         if (outTok > 0) tail.add("输出 " + thousands(outTok))

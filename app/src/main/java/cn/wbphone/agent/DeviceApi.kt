@@ -29,6 +29,15 @@ interface DeviceApi {
     fun deviceLabel(): String
 
     /**
+     * 屏幕此刻是否锁着。
+     *
+     * 只给「锁屏后台模式」用（见 PhoneToolbox.setLockedMode）：每个屏幕动作前问一次，
+     * 用户中途解锁就立刻放开，不必等任务重排。默认 false —— 拿不到这个事实的实现
+     * （后台虚拟屏、测试假设备）按「没锁」处理，与加这个方法之前的行为一致。
+     */
+    fun screenLocked(): Boolean = false
+
+    /**
      * 用系统 Intent 办一件「一句话的事」：设闹钟、计时器、日历、拨号盘、短信草稿、
      * 分享、导航、打开链接、跳设置页。
      *

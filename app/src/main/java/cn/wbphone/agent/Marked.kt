@@ -29,6 +29,7 @@ object Marked {
         val level: Int,            // h 的级别 1-6
         val lines: MutableList<List<Seg>>,
         val gap: Int,
+        val lang: String = "",     // code 的围栏语言（```python 里的 python），别的块为空
     )
 
     /** 标题的 `# `、列表的 `- `、编号的 `1. `——块级记号只认行首。 */
@@ -45,6 +46,7 @@ object Marked {
         var gap = 0
         val codeLines = ArrayList<String>()
         var inCode = false
+        var codeLang = ""
 
         // 手动带下标遍历：表格要把连续的 | 行一把吞掉，for-each 给不了「跳到第 j 行」
         val all = src.lineSequence().toList()
@@ -56,14 +58,14 @@ object Marked {
                 // 每行代码独立占块里的一行——渲染器按行补换行，行缩进才能活下来；
                 // 之前整块塞一条 line，段间没有分隔，代码全挤成一坨。
                 if (raw.trimStart().startsWith("```")) {
-                    out.add(Block("code", 0, ArrayList(codeLines.map { listOf(Seg(it)) }), gap))
-                    codeLines.clear(); inCode = false; gap = 0
+                    out.add(Block("code", 0, ArrayList(codeLines.map { listOf(Seg(it)) }), gap, codeLang))
+                    codeLines.clear(); inCode = false; gap = 0; codeLang = ""
                 } else codeLines.add(raw)
                 i++; continue
             }
             val t = raw.trimEnd()
             if (t.isBlank()) { gap++; i++; continue }
-            if (t.trimStart().startsWith("```")) { inCode = true; i++; continue }
+            if (t.trimStart().startsWith("```")) { inCode = true; codeLang = fenceLang(t); i++; continue }
 
             // 表格：连续以 | 开头的行，第二行是 |---| 分隔行才算数。
             // 分隔行直接扔掉（对齐信息在窄气泡里没用），其余行收成紧凑行。
@@ -103,8 +105,15 @@ object Marked {
             merge(out, "p", inline(t), gap); gap = 0; i++
         }
         // 没等到闭合围栏：攒下的行照样当代码块渲染
-        if (codeLines.isNotEmpty()) out.add(Block("code", 0, ArrayList(codeLines.map { listOf(Seg(it)) }), gap))
+        if (codeLines.isNotEmpty()) out.add(Block("code", 0, ArrayList(codeLines.map { listOf(Seg(it)) }), gap, codeLang))
         return out
+    }
+
+    /** 围栏开头的语言名：```python / ```kotlin trailing info，取第一个词，没有就空。 */
+    private fun fenceLang(line: String): String {
+        val s = line.trimStart().removePrefix("```").trim()
+        if (s.isEmpty()) return ""
+        return s.split(Regex("\\s+"))[0].lowercase().take(16)
     }
 
     /** 同类块且中间没有空行 = 一组贴着的行（连着的列表项、没空行的段落），并进上一块。 */

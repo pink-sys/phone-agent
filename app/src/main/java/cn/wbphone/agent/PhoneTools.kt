@@ -81,11 +81,17 @@ const val WECHAT_PASTE_STEPS =
  * 不看模型自述——提示词管不住的事，只能靠代码管。
  */
 class PhoneToolbox(
-    private val deviceProvider: () -> DeviceApi?,
+    /**
+     * 设备层按会话分路：常规会话给物理屏（PhoneAccessibilityService），
+     * 用户明确点名进虚拟屏的会话给后台虚拟屏（BackgroundDevice）。
+     * owner 是会话 id；测试里忽略它返回固定设备即可。
+     */
+    private val deviceProvider: (owner: String) -> DeviceApi?,
     /** 应用名 → 包名。Android 侧注入 PackageManager 查询，测试里注入固定表。 */
     private val resolvePackage: (String) -> String? = { null },
     /** 审批闸门。null 表示不设防（只在测试里这么用）。 */
     private val approval: ApprovalGate? = null,
+
     /**
      * 工作台（文件 / 搜索 / 网页）。null 表示只暴露手机工具。
      *
@@ -99,16 +105,71 @@ class PhoneToolbox(
      * 那些是宿主的事。工具层只负责「把目标交出去、把结论带回来、顺手报一下进度」。
      */
     private val delegate: ((goal: String, focus: String, onProgress: (String) -> Unit, isCancelled: () -> Boolean) -> ToolResult)? = null,
+
+    /**
+     * 站在后台虚拟屏上跑（不打扰模式）。
+     *
+     * 影响两处租约语义：抢的是 [PhoneLease.tryAcquireBackground] 那个槽（物理屏
+     * 和后台屏互不阻塞，用户在用手机时后台任务照常跑）；beginTask 判断「上一位
+     * 是谁」也按同一块屏算。设备层（deviceProvider）负责真的换屏，这里只管排队。
+     */
+    private val backgroundLease: Boolean = false,
+
+    /**
+     * 虚拟屏开关的实现端（phone_virtual_screen）。null = 没接这个能力
+     * （纯 JVM 测试），工具就不暴露——模型去调一个必然失败的工具只会白烧一轮。
+     * 实现端负责环境闸门（Shizuku、无障碍、建屏）和开关记账；
+     * 返回 tool 结果 JSON（ok:true 时 toolbox 只补一次 invalidate）。
+     */
+    private val virtualCtl: ((owner: String, enable: Boolean) -> String)? = null,
+
+    /**
+     * 定时任务的实现端（schedule_task）。null = 没接这个能力，工具不暴露。
+     *
+     * 和虚拟屏一样只传一个 lambda：工具层不该知道闹钟怎么挂、任务存在哪，
+     * 它只负责把模型填的参数原样交出去、把结果原样带回来。
+     * 真正的解析在 [ScheduleTool]（纯 JVM 可测），落盘在 AgentHost。
+     */
+    private val scheduleCtl: ((owner: String, args: JSONObject) -> String)? = null,
+
+    /**
+     * 这个会话当前是否站在虚拟屏上。决定两件事：设备层给哪块屏
+     * （见 [deviceProvider]）、租约抢哪个槽（虚拟屏会话抢后台槽，
+     * 和物理屏上的操作互不阻塞）。
+     */
+    private val virtualOwner: (owner: String) -> Boolean = { false },
 ) : Toolbox {
 
-    @Volatile private var lastOutline: ScreenOutline.Rendered? = null
+    /**
+     * 按屏分的界面状态：前台物理屏与后台虚拟屏各一份。
+     *
+     * 之前四份字段全工具箱共享：前台会话读屏刚把序号表刷成物理屏，
+     * 虚拟会话一次读屏就把它覆盖成虚拟屏——前台按序号点下去，坐标是另一块屏的。
+     * 序号表 / 事实 / 截图 / 动作前快照各自只在自己那块屏上流转。
+     * 子代理额度 subTasks 不分屏：它是按任务记账的，不跟着屏幕走。
+     */
+    private class ScreenState {
+        @Volatile var outline: ScreenOutline.Rendered? = null
+        @Volatile var beforeAction: String? = null
+        @Volatile var facts: ScreenFacts = ScreenFacts()
+        @Volatile var shot: ShotFrame? = null
+    }
 
-    /** 动作前的界面大纲快照，供「点了没生效」对比。只在动作执行前一刻抓。 */
-    @Volatile private var beforeActionOutline: String? = null
+    private val fgState = ScreenState()
+    private val bgState = ScreenState()
 
-    @Volatile private var lastFacts: ScreenFacts = ScreenFacts()
+    /**
+     * 调用方那块屏的状态。backgroundToolbox 恒走 bgState；
+     * 前台工具箱按会话是否进了虚拟屏分路（virtualOwner 认 AgentHost.virtualSessions）。
+     * owner 为 null 时（纯 JVM 测试、或 execute 之外）走前台——与今天的行为一致。
+     */
+    private fun screenStateFor(owner: String?): ScreenState {
+        if (backgroundLease) return bgState
+        return if (owner != null && virtualOwner(owner)) bgState else fgState
+    }
 
-    @Volatile private var lastShot: ShotFrame? = null
+    /** 当前这次工具调用那块屏的状态：execute 进门已把 owner 登记进 tlOwner。 */
+    private fun screenState(): ScreenState = screenStateFor(tlOwner.get())
 
     /**
      * 本任务已经派出过几个子代理。
@@ -119,36 +180,118 @@ class PhoneToolbox(
      */
     @Volatile private var subTasks = 0
 
+    /**
+     * 当前线程正在服务的会话 id（execute 进门登记，出门清除）。
+     * device() 按它找宿主要哪块屏。用 ThreadLocal：工具箱是全局单例，
+     * 字段会在并发会话间串号。
+     */
+    private val tlOwner = ThreadLocal<String>()
+
+    /**
+     * 登记在「锁屏后台模式」里的会话（见 [setLockedMode]）。
+     *
+     * 按会话 id 记、不用全局布尔：工具箱是单例，同一时刻可能还有别的会话在跑
+     * （用户一边聊天、一边有个后台定时任务到点），全局开关会把正在用的那个会话
+     * 的屏幕工具一起锁死。
+     */
+    private val lockedOwners: MutableSet<String> =
+        java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap<String, Boolean>())
+
+    /**
+     * 登记/注销某个会话的锁屏后台模式。由 AgentHost 在定时任务开跑前设上、
+     * 收尾时注销——工具层不自己判断「该不该跑」，那是调度侧的职责
+     * （[SchedulePolicy.backgroundMode]），这里只负责执行期不许碰屏幕。
+     */
+    fun setLockedMode(owner: String, locked: Boolean) {
+        if (locked) lockedOwners.add(owner) else lockedOwners.remove(owner)
+    }
+
+    /**
+     * 这一下屏幕动作要不要挡。
+     *
+     * 登记过锁屏模式的会话，每次调用前再看一眼真实锁屏状态：用户半夜醒来把手机
+     * 解了锁，任务不该还傻等着——解锁了就立刻放开，不必等下一轮任务。
+     * 设备层问不到（无障碍没开）就按锁着算：宁可挡一下，也不能在锁屏上瞎点。
+     */
+    private fun screenBlocked(owner: String): Boolean {
+        if (!lockedOwners.contains(owner)) return false
+        val d = deviceProvider(owner)
+        if (d != null && !d.screenLocked()) {
+            lockedOwners.remove(owner)
+            return false
+        }
+        return true
+    }
+
+    /**
+     * 工作台工具的全量名单，用来路由（哪些名字该交给 [Workbench.execute]）。
+     *
+     * 取静态 [Workbench.SCHEMA_JSON] 而不是 workbench 实例的 schemas()：后者会按
+     * 开关裁剪（shell、pdf_write…），实例还可能为 null——名单缺项时工具会落到
+     * 手机工具分发，报错从「工作台没有启用」变成「未知工具」。路由用全量名单，
+     * 执行时 Workbench 内部仍会按开关拒绝（shell→SHELL_OFF、python_run→PYTHON_OFF）。
+     * lazy 缓存省得每次工具调用都重解析一遍 JSON。
+     */
+    private val benchNames: Set<String> by lazy {
+        val arr = JSONArray(Workbench.SCHEMA_JSON)
+        (0 until arr.length())
+            .mapNotNull { arr.optJSONObject(it)?.optJSONObject("function")?.optString("name") }
+            .toSet()
+    }
+
     override fun schemas(): JSONArray {
         val base = JSONArray(SCHEMA_JSON)
         // 派子代理这件事只有宿主真接了才有——不然模型会去调一个必然失败的 task，
         // 白烧一轮，还会以为是自己参数写错了反复重试。
         if (delegate != null) base.put(TASK_SCHEMA)
-        val bench = workbench ?: return base
+        // 虚拟屏同理：没接实现端就不给（测试环境里它必然失败）。
+        if (virtualCtl != null) base.put(VIRTUAL_SCHEMA)
+        // 定时任务工具：宿主接了才给。没接就是纯测试环境，暴露了只会白烧一轮。
+        if (scheduleCtl != null) base.put(ScheduleTool.SCHEMA)
         // 只有真挂了工作台才把工具暴露给模型。否则模型会去调一个必然失败的工具，
         // 白烧一轮 token，还会以为是自己用错了。
         // shell 是否在里面由 Workbench 自己决定（没开启就不给）。
-        val extra = bench.schemas()
-        for (i in 0 until extra.length()) base.put(extra.get(i))
-        return base
+        workbench?.let { bench ->
+            val extra = bench.schemas()
+            for (i in 0 until extra.length()) base.put(extra.get(i))
+        }
+        // 工具名去重：技能包的工具可能和手机工具撞名（技能不能劫持 phone_tap 这类名字，
+        // 否则模型以为在点屏，实际跑的是别人的脚本）。保留先出现的——内置永远优先。
+        // 重名在 API 侧是硬错误（400），不能指望它自己合并。
+        val out = JSONArray()
+        val names = HashSet<String>()
+        for (i in 0 until base.length()) {
+            val n = base.optJSONObject(i)?.optJSONObject("function")?.optString("name").orEmpty()
+            if (n.isEmpty() || !names.add(n)) continue
+            out.put(base.get(i))
+        }
+        return out
     }
 
-    /** 清掉上一屏的序号表与坐标系，强制模型重新看。 */
-    fun invalidate() {
-        lastOutline = null
-        lastShot = null
+    /**
+     * 清掉调用方那块屏的序号表与坐标系，强制模型重新看。
+     *
+     * owner 默认取 tlOwner（execute 里的调用都已登记）；beginTask / ensureLease
+     * 在 execute 之外、tlOwner 还没登记，必须显式传 owner——否则虚拟会话
+     * 的 beginTask 会清掉前台那份（R1 的第二种表现）。
+     */
+    fun invalidate(owner: String? = tlOwner.get()) {
+        val s = screenStateFor(owner)
+        s.outline = null
+        s.shot = null
     }
 
     /**
      * 每个任务开始：清序号、清坐标系、清审批授权、清「已加载技能」。
      *
      * 清序号这一条要分情况：现在可能还有别的会话正拿着手机在跑（见 [PhoneLease]），
-     * 这时候把 `lastOutline` / `lastShot` 清掉，等于把人家手里的序号和坐标一起废了——
+     * 这时候把这块屏的序号表清掉，等于把人家手里的序号和坐标一起废了——
      * 那正是「点到了不该点的东西」的来源。所以只有手机空闲、或者本来就是自己在用时才作废。
+     * 分屏之后这里只清调用方自己那块屏的表：另一块屏的会话不受影响。
      */
     override fun beginTask(owner: String) {
-        val holding = PhoneLease.holder()
-        if (holding == null || holding == owner) invalidate()
+        val holding = leaseHolder(owner)
+        if (holding == null || holding == owner) invalidate(owner)
         approval?.beginTask()
         // 技能正文是进这个会话的历史的；跨会话留着「已加载」标记会让新会话拿到空壳
         workbench?.beginTask()
@@ -158,6 +301,9 @@ class PhoneToolbox(
 
     /** 连续被拒太多次，agent loop 该收手了。 */
     override fun shouldAbort(): Boolean = approval?.shouldAbort == true
+
+    /** 闸门本体：定时任务跑之前要把全策略换成无人值守档（见 SchedulerService）。 */
+    fun approvalGate(): ApprovalGate? = approval
 
     /** 工作台的成品登记（聊天只给成品出卡，见 Workbench.noteDelivery）。 */
     override fun isDelivered(path: String): Boolean =
@@ -176,7 +322,10 @@ class PhoneToolbox(
         return runCatching {
             val bytes = f.readBytes()
             f.delete()
-            "data:image/jpeg;base64," + java.util.Base64.getEncoder().encodeToString(bytes)
+            // mime 按临时文件后缀：image_view 现在按字节头分流 .jpg/.png，
+            // 写死 jpeg 会把 png 字节以错误 mime 发出去
+            val mime = if (p.endsWith(".png")) "image/png" else "image/jpeg"
+            "data:$mime;base64," + java.util.Base64.getEncoder().encodeToString(bytes)
         }.getOrNull()
     }
 
@@ -191,20 +340,64 @@ class PhoneToolbox(
         onProgress: (String) -> Unit,
         isCancelled: () -> Boolean,
     ): ToolResult {
+        // 本线程正在服务的会话：设备层按它分前台/虚拟屏。用 ThreadLocal 而不是
+        // 成员字段——工具箱是全局单例，两个会话并发时字段会串号（A 的虚拟屏
+        // 设备被 B 的物理屏调用拿到）。execute 全程同步，finally 必清。
+        tlOwner.set(owner)
         return try {
             // 派子代理：不碰屏幕、不占租约，走自己的上下文，只把结论带回来。
             // 放在最前面：这件事跟工作台/闸门都无关，宿主也不一定给了工作台。
             if (name == "task") return subTask(args, onProgress, isCancelled)
 
+            // 锁屏后台模式：屏幕类工具一律拒绝。必须是硬拦，不能只靠提示词劝阻——
+            // 锁屏上按坐标点到的是紧急拨号、相机、关闭闹钟这些系统入口，一旦命中
+            // 就是「半夜打了个 110」，没有撤销按钮。
+            if (name.startsWith("phone_") && screenBlocked(owner)) {
+                return ToolResult(
+                    err(
+                        "SCREEN_LOCKED",
+                        "现在屏幕锁着，这一轮只能做后台的事：脚本、联网、文件都正常，" +
+                            "看屏幕和点按钮要等你解锁手机。别重试这个调用（重试也一样），" +
+                            "把需要解锁才能做的步骤写进最终结论。"
+                    )
+                )
+            }
+
+            // 虚拟屏开关：不占租约、不碰当前屏——它改变的是「之后的操作打在哪块屏上」。
+            // 开关本身走实现端（环境闸门和记账都在那），这里只管路由和清表。
+            if (name == "phone_virtual_screen") {
+                val ctl = virtualCtl
+                    ?: return ToolResult(err("UNSUPPORTED", "这个版本没有接虚拟屏能力"))
+                val enable = when (args.optString("action").lowercase()) {
+                    "on" -> true
+                    "off" -> false
+                    else -> return ToolResult(
+                        err("BAD_REQUEST", "action 只能是 on（进入虚拟屏）或 off（退回物理屏）")
+                    )
+                }
+                val text = ctl(owner, enable)
+                // 屏换了：上一屏的序号和坐标系全部作废，操作前必须重新看
+                invalidate()
+                return ToolResult(text)
+            }
+
+            // 定时任务：不碰屏幕、不占租约、不过闸门——它只是在任务库里写一行、
+            // 挂一个闹钟。真正执行要等到点，走 SchedulerService 那套检查清单。
+            if (name == ScheduleTool.NAME) {
+                val ctl = scheduleCtl
+                    ?: return ToolResult(err("UNSUPPORTED", "这个版本没有接定时任务能力"))
+                return ToolResult(ctl(owner, args))
+            }
+
             // 工作台工具不碰设备、不过闸门：它们被限制在自己的沙箱目录里，
             // 写坏东西的范围有边界，不需要每次都让人点头。放在闸门之前分发。
-            if (name.startsWith("fs_") || name == "web_fetch" || name == "web_search" ||
-                name == "pdf_write" ||
-                name == "pptx_write" || name == "docx_write" || name == "xlsx_write" ||
-                name == "chart_write" || name == "html_preview" ||
-                name == "text_shot" || name == "python_run" ||
-                name == "memory_save" || name == "skill_load"
-            ) {
+            // 名单取自静态 SCHEMA_JSON（实例无关）：新加工具只改 Workbench 一处，
+            // 路由自动跟上（zip_unpack 就曾因为漏名单被当成手机工具）。
+            // 不能取 workbench?.schemas()：实例为 null 时名单是空集，工作台工具
+            // 会落到手机工具分发，报错从明确的 NO_WORKBENCH 变成「未知工具」。
+            // 静态名单之外再放行本任务注册的技能工具——schema 里有、模型会调，
+            // 不放行就报「手机端没有这个工具」（2026-11-25 真机实录）。
+            if (name in benchNames || workbench?.hasSkillTool(name) == true || workbench?.hasMcpTool(name) == true) {
                 val bench = workbench
                     ?: return ToolResult(err("NO_WORKBENCH", "工作台没有启用"))
                 // onProgress 目前只有 python_run 用（运行中的秒数上报），透传给所有
@@ -214,6 +407,12 @@ class PhoneToolbox(
                 // 在这里编码成 data URL 回传（模型亲眼验收排版），回传后立刻删掉临时文件。
                 // 预览图只给模型验收排版，聊天里不显示（showInChat = false）
                 if (name == "pdf_write") {
+                    return ToolResult(text, imageDataUrl = previewOf(text), showInChat = false)
+                }
+                // image_view（2026-11-24）：模型按需打开工作台原图。同样走 preview_path
+                // → data URL → 删临时文件；showInChat=false——这是模型看图的通道，
+                // 原图用户自己发过，再显示一遍聊天里全是重复
+                if (name == "image_view") {
                     return ToolResult(text, imageDataUrl = previewOf(text), showInChat = false)
                 }
                 return ToolResult(text)
@@ -233,7 +432,7 @@ class PhoneToolbox(
             }
 
             // 参数问题先挡掉，别让用户为一次注定失败的动作去点审批
-            if (name == "phone_tap_at" && lastShot == null) {
+            if (name == "phone_tap_at" && screenState().shot == null) {
                 return ToolResult(
                     err(
                         "STALE_SCREEN",
@@ -241,7 +440,7 @@ class PhoneToolbox(
                     )
                 )
             }
-            if (name == "phone_long_press" && lastShot == null) {
+            if (name == "phone_long_press" && screenState().shot == null) {
                 return ToolResult(
                     err(
                         "STALE_SCREEN",
@@ -253,7 +452,7 @@ class PhoneToolbox(
             // 闸门在最前面：先把「要不要问人」解决掉，再谈怎么执行。
             // 判定前先抓一次当前屏幕——用上一屏的事实做判断等于用过期地图过雷区。
             val guarded = approval != null && name in RISKY_ACTIONS
-            val facts = if (guarded) refreshFacts() else lastFacts
+            val facts = if (guarded) refreshFacts() else screenState().facts
             val target = when (name) {
                 "phone_tap" -> tapTarget(args.optInt("index", -1))
                 "phone_tap_at" -> "坐标点按"
@@ -276,7 +475,7 @@ class PhoneToolbox(
                 )
             }
             // 动作前的界面快照：给 attachScreenAfter 对比「点了到底动没动」用
-            if (name in MUTATING_ACTIONS) beforeActionOutline = lastOutline?.text
+            if (name in MUTATING_ACTIONS) screenState().beforeAction = screenState().outline?.text
             val text = when (name) {
                 "phone_status" -> status()
                 "phone_read_screen" -> readScreen()
@@ -292,6 +491,8 @@ class PhoneToolbox(
             ToolResult(attachScreenAfter(name, text))
         } catch (e: Exception) {
             ToolResult(err("EXEC_FAILED", e.message ?: "执行异常"))
+        } finally {
+            tlOwner.remove()
         }
     }
 
@@ -346,13 +547,23 @@ class PhoneToolbox(
     private fun ensureLease(owner: String): Boolean {
         // 没有会话身份（纯 JVM 测试）：不参与租约，保持老行为
         if (owner.isEmpty()) return true
-        // 已经拿着了：同一任务里后续的每一次调用都走这条
-        if (PhoneLease.holder() == owner) return true
-        if (!PhoneLease.tryAcquire(owner)) return false
+        // 已经拿着了：同一任务里后续的每一次调用都走这条（按自己那块屏算）
+        if (leaseHolder(owner) == owner) return true
+        // 虚拟屏会话抢后台槽：它在另一块屏上干活，不该挡住物理屏上的别的会话，
+        // 也不该被物理屏的会话挡住
+        val onVirtual = backgroundLease || virtualOwner(owner)
+        val acquired =
+            if (onVirtual) PhoneLease.tryAcquireBackground(owner) else PhoneLease.tryAcquire(owner)
+        if (!acquired) return false
         // 刚接手：上一屏的序号和坐标系不属于自己，必须重新看一遍
-        invalidate()
+        invalidate(owner)
         return true
     }
+
+    /** 自己这块屏的当前持有者。前台看物理屏，后台/虚拟屏会话看后台槽。 */
+    private fun leaseHolder(owner: String): String? =
+        if (backgroundLease || virtualOwner(owner)) PhoneLease.backgroundHolder()
+        else PhoneLease.holder()
 
     // ------------------------------------------------------------ 各工具
 
@@ -369,9 +580,9 @@ class PhoneToolbox(
         if (!payload.optBoolean("ok", false)) {
             return err(payload.optString("code", "READ_FAILED"), payload.optString("error", "读屏失败"))
         }
-        lastFacts = ScreenFactsReader.fromPayload(payload)
+        screenState().facts = ScreenFactsReader.fromPayload(payload)
         val rendered = ScreenOutline.render(payload, withBounds = false)
-        lastOutline = rendered
+        screenState().outline = rendered
         return rendered.text
     }
 
@@ -409,8 +620,9 @@ class PhoneToolbox(
         // 界面零变化检测：动作前后的屏幕大纲一字不差，这个操作多半没生效。
         // WebView（学习通、微信公众号页）里无障碍 ACTION_CLICK 经常「报告成功、实际没反应」，
         // 模型上一版只能瞎猜着换坐标连点二十几轮。把这句话硬塞进结果，它在同一轮就能改道。
-        val before = beforeActionOutline
-        beforeActionOutline = null
+        val st = screenState()
+        val before = st.beforeAction
+        st.beforeAction = null
         val unchanged = before != null && before.trim() == after.trim()
         return JSONObject(text).put("screen_after", after).apply {
             if (unchanged) {
@@ -442,7 +654,7 @@ class PhoneToolbox(
     private fun tap(index: Int): String {
         val d = device() ?: return err("NO_ACCESSIBILITY", "无障碍服务未开启")
         if (index <= 0) return err("BAD_REQUEST", "index 必须是 read_screen 返回的正整数序号")
-        val outline = lastOutline
+        val outline = screenState().outline
             ?: return err("STALE_SCREEN", "上一屏的序号已失效，请重新 read_screen 再点")
         val center = outline.center(index)
             ?: return err("NO_SUCH_INDEX", "没有序号 $index 的元素（当前屏共 ${outline.count} 个），请重新读屏")
@@ -471,7 +683,7 @@ class PhoneToolbox(
      */
     private fun tapAt(x: Int, y: Int): String {
         val d = device() ?: return err("NO_ACCESSIBILITY", "无障碍服务未开启")
-        val frame = lastShot
+        val frame = screenState().shot
             ?: return err(
                 "STALE_SCREEN",
                 "还没有可用的截图。坐标点按必须先 phone_screenshot，用那张图上的像素坐标来点"
@@ -506,7 +718,7 @@ class PhoneToolbox(
      */
     private fun longPress(x: Int, y: Int): String {
         val d = device() ?: return err("NO_ACCESSIBILITY", "无障碍服务未开启")
-        val frame = lastShot
+        val frame = screenState().shot
             ?: return err(
                 "STALE_SCREEN",
                 "还没有可用的截图。长按必须先 phone_screenshot，用那张图上的像素坐标来按"
@@ -573,7 +785,8 @@ class PhoneToolbox(
             // （2026-11-20 真机实录；文案统一走 WECHAT_PASTE_STEPS，见其注释）。
             if (resolved == "com.tencent.mm" || target.contains("微信")) {
                 note = (if (note.isEmpty()) "" else "$note ") +
-                    "微信控件树对无障碍隐藏，读屏无效：" + WECHAT_PASTE_STEPS
+                    "微信是自绘界面：不要读屏、不要按序号点，操作一律 phone_screenshot 看图，" +
+                    "用 phone_tap_at 按图上的像素坐标点。" + WECHAT_PASTE_STEPS
             }
             val notePart = if (note.isNotEmpty()) ",\"note\":\"${escape(note)}\"" else ""
             "{\"ok\":true,\"package\":\"${escape(resolved)}\"$notePart}"
@@ -649,7 +862,7 @@ class PhoneToolbox(
         val size = d.displaySize()
         // 记下坐标系：模型下一步可以直接报这张图上的像素坐标。
         // 局部放大时还要记住这块图对应屏幕的哪一块，否则点按会整体偏移。
-        lastShot = if (shotW > 0 && shotH > 0) {
+        screenState().shot = if (shotW > 0 && shotH > 0) {
             ShotFrame(
                 shotWidth = shotW,
                 shotHeight = shotH,
@@ -668,8 +881,8 @@ class PhoneToolbox(
 
         val scope = if (crop) "这是局部放大图，覆盖屏幕上 ($x,$y) 起 ${w}×${h} 的区域；" else ""
         val text = "{\"ok\":true,\"width\":$shotW,\"height\":$shotH," +
-            "\"imageBytes\":${shot.optInt("bytes", 0)},\"pointable\":${lastShot != null}," +
-            "\"note\":\"这张图已附在随后一条消息里，你能直接看到。$scope" +
+            "\"imageBytes\":${shot.optInt("bytes", 0)},\"pointable\":${screenState().shot != null}," +
+            "\"note\":\"这张图已附在随后一条消息里，你和用户都能直接看到；用户点一下就能全屏放大、还能保存进相册。$scope" +
             "图上叠了浅橙色坐标网格：每 120px 一格、每 240px 标一个数字，数字就是图片坐标。" +
             "报坐标时**先读目标旁边的刻度数字、再数格子**，不要凭感觉估。" +
             "phone_tap_at / phone_long_press 都按这张图的像素坐标报（原点左上角），手机自己换算。" +
@@ -680,27 +893,27 @@ class PhoneToolbox(
 
     // ------------------------------------------------------------ 小工具
 
-    private fun device(): DeviceApi? = deviceProvider()
+    private fun device(): DeviceApi? = deviceProvider(tlOwner.get() ?: "")
 
     /** 抓一次当前屏幕事实。只更新判定用的数据，不动给模型看的序号表。 */
     private fun refreshFacts(): ScreenFacts {
-        val d = deviceProvider() ?: return lastFacts
+        val d = device() ?: return screenState().facts
         val payload = try {
             d.readScreen()
         } catch (e: Exception) {
-            return lastFacts
+            return screenState().facts
         }
         // 读不到就沿用上一次的事实，而不是把判定依据清空。
         // 清空等于"这一屏什么都看不见，所以什么都不危险"——那正好是最不该得出的结论。
-        if (!payload.optBoolean("ok", false)) return lastFacts
+        if (!payload.optBoolean("ok", false)) return screenState().facts
         val facts = ScreenFactsReader.fromPayload(payload)
-        if (facts.isEmpty) return lastFacts
-        lastFacts = facts
+        if (facts.isEmpty) return screenState().facts
+        screenState().facts = facts
         return facts
     }
 
     private fun tapTarget(index: Int): String =
-        if (index <= 0) "" else lastOutline?.label(index) ?: ""
+        if (index <= 0) "" else screenState().outline?.label(index) ?: ""
 
     private fun err(code: String, message: String): String =
         "{\"ok\":false,\"code\":\"${escape(code)}\",\"error\":\"${escape(message)}\"}"
@@ -741,7 +954,7 @@ class PhoneToolbox(
             "type": "function",
             "function": {
               "name": "phone_status",
-              "description": "查看手机状态：设备型号、屏幕尺寸、无障碍是否可用。开始任何操作前先调一次，确认无障碍已开启。",
+              "description": "查看手机状态：设备型号、屏幕尺寸、无障碍是否可用。只在物理屏会话开始时调一次。用户点名虚拟屏时不要先调本工具——直接 phone_virtual_screen(action=on)，进入虚拟屏自带全套环境检查（Shizuku/无障碍），缺什么它会明确报出来。",
               "parameters": {"type": "object", "properties": {}, "required": []}
             }
           },
@@ -878,7 +1091,7 @@ class PhoneToolbox(
             "type": "function",
             "function": {
               "name": "phone_screenshot",
-              "description": "截取当前屏幕，你会直接看到这张图，图上叠了坐标网格和刻度数字（数字就是图片像素坐标）。只在 phone_read_screen 给不出有用信息时用——自绘界面（微信、游戏）、要判断图标颜色布局。截图比读屏贵约 15 倍，不要每次操作都截。要看清小字、小按钮（如「粘贴」菜单）用 x/y/w/h 只截那一块放大到 1080 宽，坐标按放大后的图报。",
+              "description": "截取当前屏幕，你会直接看到这张图，图上叠了坐标网格和刻度数字（数字就是图片像素坐标）。截图会以图片消息发进对话，用户也能直接看到，点一下可全屏放大、可保存到相册——用户要「截图给我/截图看看」时，调本工具然后回复引用即可，不必再写文件。只在 phone_read_screen 给不出有用信息时用——自绘界面（微信、游戏）、要判断图标颜色布局。截图比读屏贵约 15 倍，不要每次操作都截。要看清小字、小按钮（如「粘贴」菜单）用 x/y/w/h 只截那一块放大到 1080 宽，坐标按放大后的图报。",
               "parameters": {
                 "type": "object",
                 "properties": {
@@ -933,5 +1146,31 @@ class PhoneToolbox(
          * 再多（>5）通常说明任务没想清楚，该回到主线重新规划。
          */
         const val MAX_SUB_TASKS = 5
+
+        /**
+         * 虚拟屏开关。只有宿主真接了 [virtualCtl] 才出现在工具列表里。
+         *
+         * 描述里把「只有用户明确点名才用」写成硬规则：这是用户亲自定的边界——
+         * 平时绝不用、也绝不主动推荐。误用的代价是真实存在的：模型自作主张切到
+         * 虚拟屏，用户眼前什么都没发生，只会以为月溯坏了。
+         */
+        private val VIRTUAL_SCHEMA = JSONObject(
+            """
+            {
+              "type": "function",
+              "function": {
+                "name": "phone_virtual_screen",
+                "description": "进入/退出后台虚拟屏（不打扰模式）：在一块用户看不见的第二块屏上操作手机，用户的物理屏幕完全不受打扰。**只在用户明确说出「虚拟屏」或「不打扰模式」时才调用**——用户没点名绝不要调，也绝不主动推荐；平时一切操作照旧走物理屏。用户点名时**直接调本工具 action=on**，不要先调 phone_status（进入时自带全套环境检查）。进入后所有 phone_* 工具自动作用于虚拟屏（720×1600），读屏/截图按虚拟屏的尺寸和序号来。纯金融类应用会被硬性拒绝（微信/QQ 除外，里面的付款动作由审批闸门拦）。普通操作（刷推荐流、点视频）在虚拟屏上都稳定；个别页面（如抖音搜索页这类 singleTask 页）被点开后可能被系统路由回主屏、虚拟屏短暂黑屏——**这是已知现象，不必回避**：用户明确要求搜索/点开某页就照做，黑屏时月溯会自动把应用拉回虚拟屏（页面状态保留，note 里会说明），继续任务即可，不要干等、不要按 back、不要反复重读；只有报 ROUTED_TO_MAIN_SCREEN（自动拉回也失败）才停下如实告诉用户。虚拟屏上的截图会以图片消息发进对话，**用户在对话里直接能看到**（点一下可全屏放大、可保存进相册）——用户要「截图给我」时，截完直接回复引用即可，不必再写文件。phone_intent 在虚拟屏不可用（报 UNSUPPORTED 就改用读屏点按）。任务做完、或用户让你退出时，调本工具 action=off 回到物理屏。",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "action": {"type": "string", "enum": ["on", "off"], "description": "on=切到虚拟屏（需要 Shizuku 已连接并授权，报错时把修复步骤告诉用户）；off=退回物理屏"}
+                  },
+                  "required": ["action"]
+                }
+              }
+            }
+            """.trimIndent()
+        )
     }
 }

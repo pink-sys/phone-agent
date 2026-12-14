@@ -18,6 +18,13 @@ object Config {
     const val MAX_CONTINUES = 2
 
     /**
+     * pptx_write 单次软上限。工具调用参数太长会被模型写断成非法 JSON——
+     * 宁可让工具明说「请分两次」，也让模型按 slides 技能的分段写纪律拆文件。
+     */
+    const val PPTX_SOFT_MAX_SLIDES = 10
+    const val TOOL_ARGS_SOFT_MAX_CHARS = 20_000
+
+    /**
      * 空回复兜底的重试上限。模型偶尔会交白卷（无文字、无工具调用），直接收尾的表象
      * 是「已完成」却一句话都没有、也没有运行指示——用户只能手动发「继续」。
      * 交给循环自动推一把，最多这个次数；连续正常轮次后计数清零。
@@ -39,14 +46,18 @@ object Config {
      * - TEMPERATURE 0.2：操作类任务的每一步都是**有唯一正确答案**的判断（点哪个元素、要不要等），
      *   高温只带来随机跑偏。dsh-Go 那边也是显式低温。
      * - TOP_P 0.9：配合低温收窄候选，避免偶发的离谱选择。
-     * - MAX_TOKENS 8192：给足输出空间。工具调用参数偶尔会很长，掐太紧会把 JSON 截断成非法。
+     * - MAX_TOKENS 16384：给足输出空间。工具调用参数偶尔会很长，掐太紧会把 JSON 截断成非法；
+     *   上限不是花费——只有输出真写那么长才多花。上游不支持就回落 [MAX_TOKENS_FALLBACK] 重发。
      *
      * 这些参数会被网关降档逻辑处理：档位 1 原样保留，2 档起会被摘掉（见 GatewayPlan.prepare），
      * 所以就算上游不认，也不会因此报错。
      */
     const val TEMPERATURE = 0.2
     const val TOP_P = 0.9
-    const val MAX_TOKENS = 8192
+    const val MAX_TOKENS = 16384
+
+    /** 上游嫌 [MAX_TOKENS] 太大时的回落值（粘住：进程内不再回升）。 */
+    const val MAX_TOKENS_FALLBACK = 8192
 
     /** 默认思考深度：标准（不额外指定，走服务端默认）。见 [Think]。 */
     const val THINK_LEVEL = Think.STD
@@ -63,6 +74,13 @@ object Config {
     const val IAT_APP_ID = Secrets.IAT_APP_ID
     const val IAT_API_KEY = Secrets.IAT_API_KEY
     const val IAT_API_SECRET = Secrets.IAT_API_SECRET
+
+    // 云端搜索的两把 key（Tavily / Keenable）**不再编进包**：2026-12-14 起由用户在
+    // 设置 › 搜索 API 自己填，加密存在 Vault 里（见 SearchKeys.kt）。
+    //
+    // 原因就是公开仓库：APK 里的字符串能被原样抠出来，一推送，key 就跟着进了
+    // 所有人都能下载的历史。现在包里和仓库里都没有真 key；填不填都能搜——
+    // 没填先走 Keenable 免 key 公共端点，再不行落到网页抓取链路（SearchFallback.kt）。
 }
 
 /**

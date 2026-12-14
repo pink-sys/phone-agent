@@ -103,22 +103,29 @@ object ScreenOutline {
             }
         }
 
-        walk(root, 0)
-
         val width = screen.optInt("width")
         val height = screen.optInt("height")
         val pkg = screen.optString("package")
+
+        // 微信自绘界面（2026-11-23 真机复盘）：它的控件树不再完全隐藏——无障碍能读到
+        // 几十个「幽灵节点」，但和真实 UI 对不上，模型按序号点必点错（点 tab 进了别的
+        // 页面）。自绘应用一律不渲染序号大纲，强制「截图 + 坐标」模式；配套改动见
+        // PhoneAccessibilityService.tap（微信跳过 ACTION_CLICK 快捷通道，只走真手势）。
+        val selfDrawn = pkg == "com.tencent.mm"
+        if (!selfDrawn) walk(root, 0)
+
         val header = buildString {
             append("屏幕 ").append(width).append('×').append(height)
             if (pkg.isNotEmpty()) append(" · ").append(pkg)
-            append(" · ").append(counter).append(" 个可定位元素")
+            if (selfDrawn) append(" · 自绘界面，序号不可用")
+            else append(" · ").append(counter).append(" 个可定位元素")
         }
 
         val parts = ArrayList<String>()
         parts.add(header)
         parts.addAll(lines)
         if (truncated) parts.add("… 已截断（超过 $maxNodes 个元素，先滚动或缩小范围）")
-        if (counter == 0) {
+        if (counter == 0 && !selfDrawn) {
             parts.add("（没读到可定位元素：界面可能是自绘的，也可能正在启动/切换动画中。等 1~2 秒重读一次，" +
                 "还不行就截屏看真实画面。如果上面标着「月溯自己」，说明前台还是聊天界面，先启动目标 App）")
         }
@@ -140,14 +147,17 @@ object ScreenOutline {
             )
         }
 
-        // 微信整棵控件树对无障碍隐藏（2026-11-20 真机实录）：大纲永远为空、序号没有，
-        // 普通输入路径全部失效，输入要走剪贴板三步盲操作。工序卡挂在读屏结果上——
-        // 模型此刻正看着这块，比塞在常驻提示词里省 token，也比「靠模型记得」可靠。
-        // v1.4.5 起主提示词不再常驻微信三步；文案唯一一份在 WECHAT_PASTE_STEPS
-        // （PhoneTools.kt），这张卡 + phone_input 描述 + launch_app note 三个注入点全引用它。
-        if (pkg == "com.tencent.mm") {
+        // 微信自绘界面（2026-11-20 真机实录：树整棵隐藏；2026-11-23 复盘：树半隐藏出
+        // 幽灵节点，序号点了必错）。序号大纲已整个不渲染（见上方 selfDrawn），这张卡
+        // 告诉模型正确的操作路径。工序卡挂在读屏结果上——模型此刻正看着这块，
+        // 比塞在常驻提示词里省 token，也比「靠模型记得」可靠。
+        // 文案唯一一份在 WECHAT_PASTE_STEPS（PhoneTools.kt），这张卡 + phone_input
+        // 描述 + launch_app note 三个注入点全引用它。
+        if (selfDrawn) {
             parts.add(
-                "〔微信〕控件树对无障碍隐藏，读屏手段全部无效，不要反复 read_screen 验证。" +
+                "〔微信〕自绘界面：控件树里的元素是幽灵节点，和真实界面对不上，" +
+                    "按序号点必点错——不要用序号、不要反复 read_screen，也别信大纲里的元素。" +
+                    "操作一律 phone_screenshot 看图，用 phone_tap_at 按图上的像素坐标点。" +
                     WECHAT_PASTE_STEPS +
                     "若被收成悬浮小窗（四周有边框、露出别的应用），先双击顶部横条放大全屏再操作。"
             )

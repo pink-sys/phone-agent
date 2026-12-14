@@ -150,6 +150,26 @@ object RiskRules {
     }
 
     /**
+     * 聊天应用里带钱包：微信（微信支付）、QQ（QQ 钱包）。
+     * 后台可以打开它们——夜间看红点是不打扰模式的主场景，连打开都禁它就废了。
+     * 里面的付款动作照旧由闸门按「屏幕上出现付款字样」拦，那才是真正的防线。
+     */
+    private val MESSENGER_WITH_WALLET = listOf(
+        "com.tencent.mm",
+        "com.tencent.mobileqq",
+    )
+
+    /**
+     * 纯金融类：连「打开」都不该在后台发生（用户看不见屏幕上发生了什么）。
+     * 与 [isPaymentApp] 的差别就是把聊天+钱包的应用摘出去了。
+     */
+    fun isFinanceOnlyApp(pkg: String): Boolean {
+        if (!isPaymentApp(pkg)) return false
+        val lower = pkg.lowercase()
+        return MESSENGER_WITH_WALLET.none { lower.startsWith(it) }
+    }
+
+    /**
      * 判定一次动作。
      *
      * @param action 工具名
@@ -350,6 +370,16 @@ data class ApprovalPolicy(
     /** SENSITIVE 级是否也拦。关掉只拦 CRITICAL——CRITICAL 永远拦，没有开关。 */
     val askOnSensitive: Boolean = true,
     val timeoutSeconds: Int = 120,
+    /**
+     * 无人值守全权档：一切拦截自动放行。只该由定时任务的全权委托档设置，
+     * 创建任务时要单独勾选确认，不能默认（2026-11-21 定时任务设计 · 落地版）。
+     */
+    val autoApproveBlocked: Boolean = false,
+    /**
+     * 无人值守只读档：拦截直接按拒绝处理，不弹卡。拒绝文案指名「定时任务只读」，
+     * 模型自己改道把已查到的内容汇总收尾。
+     */
+    val autoDenyBlocked: Boolean = false,
 )
 
 /**
@@ -360,9 +390,14 @@ data class ApprovalPolicy(
  */
 class ApprovalGate(
     private val prompter: ApprovalPrompter,
-    private val policy: ApprovalPolicy = ApprovalPolicy(),
+    // 可换：定时任务跑之前会把全策略换成无人值守档，跑完换回来（见 SchedulerService）。
+    // @Volatile：guard 在工作线程，换策略在服务线程。
+    @Volatile var policy: ApprovalPolicy = ApprovalPolicy(),
     private val log: (String) -> Unit = {},
 ) {
+
+    /** 审批卡挂起前的钩子。定时任务用它发全屏意图通知把人叫回来点确认。 */
+    @Volatile var onAwait: ((ApprovalRequest) -> Unit)? = null
 
     /**
      * 「本任务内允许」的键是 `规则|目标文本`，不是规则本身。
@@ -410,6 +445,25 @@ class ApprovalGate(
         if (!hit.blocked) return null
         if (hit.risk == Risk.SENSITIVE && !policy.askOnSensitive) return null
 
+        // 全权委托档：创建任务时单独确认过才开，到点自动放行并留痕
+        if (policy.autoApproveBlocked) {
+            allowedCount += 1
+            log("✓ 定时任务全权档自动放行：${hit.rule}")
+            return null
+        }
+        // 只读档：直接按拒绝处理，不弹卡。文案止住模型重试和绕路的念头
+        if (policy.autoDenyBlocked) {
+            deniedCount += 1
+            log("✕ 定时任务只读档拒绝：${hit.rule}")
+            return buildString {
+                append("{\"ok\":false,\"code\":\"SCHEDULED_READ_ONLY\",\"error\":\"")
+                append(Json.escape("这是无人值守的定时任务（只读档），付款、发送、删除这类对外动作不能做。"))
+                append("\",\"hint\":\"")
+                append(Json.escape("不要重试，也不要换工具绕过。把已经查到的内容汇总成回答收尾。"))
+                append("\"}")
+            }
+        }
+
         val key = "${hit.rule}|${hit.target.take(32)}"
         synchronized(allowedKeys) { if (allowedKeys.contains(key)) return null }
 
@@ -425,6 +479,8 @@ class ApprovalGate(
         )
         awaiting = request
         log("⏸ 拦截 $action（${hit.rule}）：${hit.reason}")
+        // 审批卡挂起前通知外界：定时任务用它把人叫回来（屏幕可能根本没亮）
+        runCatching { onAwait?.invoke(request) }
 
         val decision = try {
             prompter.ask(request)

@@ -249,7 +249,10 @@ object SubAgent {
         try {
             // 子代理绝不自动续跑：它自己就有轮数上限，再续 2 次等于三倍时长，
             // 而「十轮还没收敛」本来就该收手（真机实录：10 轮被续成 30 轮，跑了 19 分钟）。
-            loop.run(goal, listener, maxContinues = 0)
+            // 收尾提醒开着：剩 2 轮时引擎替它喊收工——模型不知道第几轮，
+            // 提示词里「从第 7 轮起写结论」形同虚设（2026-11-22 实录：3 个子代理
+            // 10 轮全在搜索，全灭于 SUB_INCOMPLETE）。
+            loop.run(goal, listener, maxContinues = 0, wrapUpNudge = true)
         } catch (e: Exception) {
             failure = Errors.humanize(e.message ?: e.javaClass.simpleName)
         }
@@ -310,12 +313,15 @@ object SubAgent {
         if (final.isNotBlank() && !loop.lastCompleted) {
             val why = "子代理跑了 " + maxTurns + " 轮还没给出结论，可能是目标太大。" +
                 "把它拆小一点再派，或者自己用工具做。"
+            // partial 带模型在工具间隙说的原话（留尾巴 1200 字）：那是它真正查到的线索。
+            // 带引擎那句「还没完成」回去毫无信息量，主线只能原样再烧一遍。
+            val tail = narration.toString().trim()
             return ToolResult(
                 text = JSONObject()
                     .put("ok", false)
                     .put("code", "SUB_INCOMPLETE")
                     .put("error", why)
-                    .put("partial", final.take(1_200))
+                    .put("partial", if (tail.isNotEmpty()) tail.take(1_200) else final.take(1_200))
                     .toString(),
                 promptTokens = prompt,
                 completionTokens = completion,

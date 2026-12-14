@@ -37,6 +37,21 @@
         TYPE_APPLICATION_OVERLAY 需要用户在设置里点一次「显示在应用上层」。
     -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!--
+        定时任务（USE_EXACT_ALARM：targetSdk 34 下普通级权限，声明即授予且用户撤不掉；
+        SCHEDULE_EXACT_ALARM 在 Android 14 对新装应用默认拒绝，侧载 APK 别走那条路）。
+    -->
+    <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
+    <!-- 定时任务执行期间持锁：跑任务的全程 CPU 和屏幕不能睡 -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- 定时任务到点/审批挂起时全屏意图把屏幕点亮叫人（被收则退化成横幅） -->
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+    <!--
+        不打扰模式走 Shizuku（shell 身份跑 am start 的 display 参数与 input 注入）。
+        这条是 Shizuku 的客户端 API 权限：由 Shizuku 管理器在授权时授予，
+        不占运行时权限流程；ShizukuProvider 靠它挡住别的应用来摸 binder。
+    -->
+    <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
 
     <!--
         Android 11+ 包可见性：不声明这条，PackageManager 默认看不见其他应用，
@@ -79,6 +94,39 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!--
+            分享中转页：SEND/SEND_MULTIPLE 挂在这个专属 Activity 上，不挂 MainActivity。
+            原因见 ShareProxyActivity 头注释——vivo 等 ROM 的分享面板会把桌面启动器
+            Activity 滤掉（真机实录：解析表里有月溯、面板里不出现，点了也停在原 App）。
+            全类型接（*/*）：文字、图片之外，PDF/文档/zip 直接存工作台，视频等不认识的也存——
+            月溯的文件处理本来就是「能读的读、不能读的存」这一套。只接 SEND/SEND_MULTIPLE：
+            VIEW 会让月溯混进「打开链接」列表（自封浏览器），PROCESS_TEXT 是另一套协议。
+
+            CATEGORY_DEFAULT 必须有：startActivity 派发隐式 intent 时会自动给它补上
+            DEFAULT 类别再匹配 filter，没有这条=面板查询能查到月溯、点下去解析失败
+            （ActivityNotFoundException 被面板吞掉，停在原 App）。真机实录见下。
+            taskAffinity=""：中转页不粘进调用方（微信等）的任务栈，转发 NEW_TASK 干净落地。
+            Theme.NoDisplay：无窗口 activity，转发即 finish，不会闪一帧白屏。
+        -->
+        <activity
+            android:name=".ShareProxyActivity"
+            android:exported="true"
+            android:theme="@android:style/Theme.NoDisplay"
+            android:taskAffinity=""
+            android:noHistory="true"
+            android:excludeFromRecents="true">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
             </intent-filter>
         </activity>
 
@@ -130,15 +178,56 @@
             android:exported="false"
             android:grantUriPermissions="true" />
 
+        <!--
+            Shizuku 客户端接入口（AAR 的 ShizukuProvider，手工合并进本 manifest）。
+            Shizuku 服务（shell 身份）启动时把 binder 推到这个 provider——靠它收。
+            authority 必须是「应用包名.shizuku」。**不能加 android:permission**：
+            服务以 shell（uid 2000）跑，它不持有应用级权限，加了这个属性
+            AMS 会在 provider 代码运行前直接拒绝推送（真机实测：DSH Go 没有这个
+            属性所以能收，月溯加了就收不到）。内部校验由 provider 代码自己做。
+        -->
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="cn.wbphone.agent.shizuku"
+            android:multiprocess="false"
+            android:enabled="true"
+            android:exported="true" />
+
         <!-- 开机 / 升级后补一次：把常驻服务拉起来，需要时把无障碍开关写回去 -->
         <receiver
             android:name=".BootReceiver"
             android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
-                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
+                <!-- 锁屏引导广播不收：无 directBootAware 声明系统不发，
+                     任务文件在凭据加密区直接启动模式也读不到，挂了纯摆设 -->
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
+
+        <!-- 定时任务到点的叫醒铃：只做轻活，任务本体在前台服务里跑 -->
+        <receiver
+            android:name=".AlarmReceiver"
+            android:exported="false" />
+
+        <!-- 定时任务执行体：独立于 KeepAliveService，保活和执行不搅在一起 -->
+        <service
+            android:name=".SchedulerService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="到点执行用户创建的定时任务（查邮件、提醒等），跑完即停" />
+        </service>
+
+        <!-- 透明亮屏页：全屏意图拉起，点亮屏幕、顺手解开非安全锁，1.5 秒后自退 -->
+        <activity
+            android:name=".WakeActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:showOnLockScreen="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
     </application>
 </manifest>

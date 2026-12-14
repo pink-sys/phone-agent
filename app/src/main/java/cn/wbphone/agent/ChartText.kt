@@ -118,7 +118,7 @@ object ChartText {
 
         // ── y 轴刻度（nice number）
         val rawMax = all.max()
-        val ticks = niceTicks(0.0, ceil(rawMax * 1.08), 5)
+        val ticks = niceTicks(0.0, ceil(rawMax * 1.08), 5).ifEmpty { listOf(0.0, 1.0) }
         val yTop = ticks.last()
         val fy = { v: Double -> plotB - (v / yTop) * (plotB - plotT) }
 
@@ -246,6 +246,9 @@ object ChartText {
      * 33.3 这种刻度是图表工具最常见的难看来源，这里一步到位。
      */
     fun niceTicks(min: Double, max: Double, count: Int): List<Double> {
+        // 非有限值防御：max=∞ 时 raw=∞、mag=∞、step=∞，首项 t=ceil(..)×∞=NaN，
+        // while(NaN ≤ …) 直接为假、列表为空，调用方拿 last() 会炸——空表让调用方走兜底
+        if (!min.isFinite() || !max.isFinite()) return emptyList()
         if (max <= min) return listOf(min)
         val raw = (max - min) / (count - 1).coerceAtLeast(1)
         val mag = 10.0.pow(floor(log10(raw)))

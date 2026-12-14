@@ -78,6 +78,13 @@ unzip -q OpenJDK17U-jdk_x64_windows_hotspot_17.0.20.1_1.zip
 `aapt2` 换成 `build-tools/34.0.0/aapt2`、`d8` 换成 `build-tools/34.0.0/d8`，
 脚本其余部分不用改。
 
+## 第三方 AAR（Shizuku，不打扰模式）
+
+`tools/shizuku/` 下的三个 AAR（`aidl.aar` / `api.aar` / `provider.aar`，官方 13.1.5）是唯一的手工依赖。
+构建时 `build_apk.py` 自动把每个 AAR 里的 `classes.jar` 解到 `tools/shizuku/extracted/<name>-classes.jar`
+（`extracted/` 不进仓库）；AAR 缺失时构建直接报错，不会静默跳过。手动解也可以：
+`unzip -o tools/shizuku/api.aar classes.jar`，再改名拷到 `extracted/` 下。
+
 ## 测试脚本
 
 | 脚本 | 作用 | 需要什么 |

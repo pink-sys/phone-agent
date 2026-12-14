@@ -1,0 +1,13 @@
+{"servers":[
+  {"name":"deepwiki","url":"https://mcp.deepwiki.com/mcp"},
+  {"name":"exa","url":"https://mcp.exa.ai/mcp"},
+  {"name":"context7","url":"https://mcp.context7.com/mcp"},
+  {"name":"mslearn","url":"https://learn.microsoft.com/api/mcp"},
+  {"name":"firecrawl","url":"https://mcp.firecrawl.dev/v2/mcp"},
+  {"name":"uapis","url":"https://uapis.cn/mcp","tools":[
+    "get_misc_weather",
+    "get_misc_hotboard",
+    "get_misc_tracking_query",
+    "post_translate_text"
+  ]}
+]}

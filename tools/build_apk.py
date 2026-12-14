@@ -32,6 +32,39 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BUILD = os.path.join(ROOT, "build")
 
 
+def aar_jars():
+    """
+    第三方 AAR 拆出来的 classes.jar（tools/shizuku/extracted/ 下，*-classes.jar）。
+
+    构建是手工管线（aapt2 + kotlinc + d8 + apksigner），没有 Gradle 依赖系统，
+    所以「引依赖」就是：把 AAR 的 classes.jar 摘出来——
+      · 塞进 kotlinc 的 classpath（源码能引用到 API）
+      · 和应用类一起喂给 d8（一起转 dex）
+    Manifest 里需要的组件（ShizukuProvider、权限）手工合进 AndroidManifest.xml。
+    目前只有 Shizuku 一个第三方（tools/shizuku/，约 60KB classes）。
+
+    extracted/ 不进仓库：干净检出时不存在，第一次构建自动从 AAR 解出来
+    （只用标准库 zipfile）。AAR 缺失时直接报错退出——静默返回 [] 只会让
+    kotlinc 在 import rikka.shizuku.Shizuku 处报未解析引用，错上加错。
+    """
+    src_dir = os.path.join(ROOT, "tools", "shizuku")
+    d = os.path.join(src_dir, "extracted")
+    if not os.path.isdir(d):
+        for aar in ("aidl.aar", "api.aar", "provider.aar"):
+            path = os.path.join(src_dir, aar)
+            if not os.path.isfile(path):
+                die("缺 Shizuku AAR：%s 不存在（tools/shizuku/ 下应有 aidl/api/provider 三个 .aar）" % path)
+            os.makedirs(d, exist_ok=True)
+            with zipfile.ZipFile(path) as z:
+                try:
+                    data = z.read("classes.jar")
+                except KeyError:
+                    die("AAR 里没有 classes.jar：%s" % path)
+            with open(os.path.join(d, aar[:-4] + "-classes.jar"), "wb") as f:
+                f.write(data)
+    return sorted(glob.glob(os.path.join(d, "*-classes.jar")))
+
+
 def find_tools_dir():
     """工具链目录：环境变量优先，其次 ~/android-tools，最后是本机老位置。"""
     env = os.environ.get("WB_ANDROID_TOOLS")
@@ -48,7 +81,11 @@ LIB = os.path.join(TOOLS, "lib")
 
 # 凭证不进仓库：写在仓库根目录的 secrets.properties（gitignored），构建时生成 Secrets.kt。
 # 文件不存在的机器照样能构建——生成全空的 Secrets.kt，语音听写自动关闭，其余功能不受影响。
-SECRET_KEYS = ("IAT_APP_ID", "IAT_API_KEY", "IAT_API_SECRET")
+SECRET_KEYS = (
+    "IAT_APP_ID", "IAT_API_KEY", "IAT_API_SECRET",
+    # 搜索的两个 key（Tavily / Keenable）**不在这里**：2026-12-14 起由用户在
+    # 设置 › 搜索 API 自己填、存 Vault。编进包就等于公开，而公开仓库正是这个原因停更过。
+)
 SECRETS_KT = os.path.join(
     ROOT, "app", "src", "main", "java", "cn", "wbphone", "agent", "Secrets.kt"
 )
@@ -94,8 +131,8 @@ def write_secrets(dest=SECRETS_KT, enabled=True):
 PKG = "cn.wbphone.agent"
 MIN_SDK = "26"
 TARGET_SDK = "34"
-VERSION_CODE = "51"
-VERSION_NAME = "1.5.7"
+VERSION_CODE = "141"
+VERSION_NAME = "1.7.87"
 
 
 def die(msg):
@@ -260,28 +297,38 @@ def main():
         die("没有找到任何 .kt 源文件")
     print("  Kotlin 源文件 %d 个" % len(kotlin_files))
 
-    cp = os.pathsep.join([android_jar, kotlin_stdlib, out_classes])
+    cp = os.pathsep.join([android_jar, kotlin_stdlib, out_classes] + aar_jars())
+    # 源文件一多，整条命令行会撞上 Windows 32K 限制——kotlinc 静默返回 1，一个字都不报。
+    # 参数全部走 argfile：一行一个，临时目录没有空格不用转义。
+    args_file = os.path.join(work, "kotlinc-args.txt")
+    with open(args_file, "w", encoding="utf-8") as af:
+        for a in ["-classpath", cp,
+                  "-jvm-target", "1.8",
+                  "-no-stdlib", "-no-reflect",
+                  "-nowarn",
+                  "-d", out_classes] + kotlin_files:
+            af.write(a.replace("\n", " ") + "\n")
     run([
         java, "-cp", os.pathsep.join(compiler_cp),
         "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler",
-        "-classpath", cp,
-        "-jvm-target", "1.8",
-        "-no-stdlib", "-no-reflect",
-        "-nowarn",
-        "-d", out_classes,
-    ] + kotlin_files)
+        "@" + args_file,
+    ])
 
     print("\n== 5/7 转 dex ==")
     classes_jar = os.path.join(work, "classes.jar")
     run([jar, "--create", "--file", classes_jar, "-C", out_classes, "."])
     dex_dir = os.path.join(work, "dex")
+    extra_jars = aar_jars()
+    if extra_jars:
+        print("  第三方 AAR 类 %d 个：%s" % (
+            len(extra_jars), ", ".join(os.path.basename(j) for j in extra_jars)))
     run([
         java, "-cp", r8, "com.android.tools.r8.D8",
         "--release", "--min-api", MIN_SDK,
         "--lib", android_jar,
         "--output", dex_dir,
         classes_jar, kotlin_stdlib,
-    ])
+    ] + extra_jars)
     dex_file = os.path.join(dex_dir, "classes.dex")
     need(dex_file, "classes.dex")
 
@@ -352,7 +399,10 @@ def main():
     # 拷回工程目录
     os.makedirs(BUILD, exist_ok=True)
     final = os.path.join(BUILD, out_name)
-    shutil.copyfile(signed, final)
+    # 原地构建时 signed 和 final 是同一个路径，copyfile 会抛 SameFileError；
+    # 产物在那之前已经齐了，直接跳过。
+    if signed != final:
+        shutil.copyfile(signed, final)
     if cleanup:
         shutil.rmtree(work_root, ignore_errors=True)
 

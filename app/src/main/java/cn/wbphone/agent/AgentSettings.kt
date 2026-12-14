@@ -16,6 +16,16 @@ class AgentSettings(context: Context) {
         set(value) = sp.edit().putString(KEY_MODEL, value.trim()).apply()
 
     /**
+     * 用户自定义的模型通道（JSON，见 [ProviderCodec]）。
+     *
+     * 存成整串而不是一条条拆开：通道数量少、改动低频，整串写入不会有「半条」的中间态。
+     * 解析失败的退化由 [ProviderCodec.fromJson] 兜住（坏条目跳过），不会让设置页崩。
+     */
+    var providerList: String
+        get() = sp.getString(KEY_PROVIDERS, "") ?: ""
+        set(value) = sp.edit().putString(KEY_PROVIDERS, value).apply()
+
+    /**
      * 思考深度（[Think.LOW] / [Think.STD] / [Think.HIGH]）。
      *
      * 默认标准 = 不往请求体里加参数，和旧版逐字节一致。选低就是真的少想：
@@ -88,6 +98,16 @@ class AgentSettings(context: Context) {
         set(value) = sp.edit().putBoolean(KEY_SKILLS_ON, value).apply()
 
     /**
+     * 每早简报：把今天到期的待办、你关注的话题在热榜上的命中攒成一条通知。
+     *
+     * 默认关：早上第一条通知应该是真事，而不是我们猜他想看的。开了之后
+     * 「定时任务」列表里会出现一张「每早简报」的卡，时间是 08:00，能改、能删。
+     */
+    var briefOn: Boolean
+        get() = sp.getBoolean(KEY_BRIEF_ON, false)
+        set(value) = sp.edit().putBoolean(KEY_BRIEF_ON, value).apply()
+
+    /**
      * 被单独停用的技能名。
      *
      * 为什么是「禁用名单」而不是「启用名单」：技能是可以随时往 skills/ 里加的，
@@ -156,8 +176,63 @@ class AgentSettings(context: Context) {
         get() = sp.getBoolean(KEY_PY_ON, false)
         set(value) = sp.edit().putBoolean(KEY_PY_ON, value).apply()
 
+    /**
+     * MCP 外部工具服务。**默认关**——配置文件（工作台 mcp.json）模型随时能写，
+     * 但开关只有用户能拨：没有这道闸，模型写一份配置就能接上任意服务器，
+     * 等于绕过了整个审批体系。开着时每次对话前会连接配置里的服务并注册工具。
+     */
+    var mcpOn: Boolean
+        get() = sp.getBoolean(KEY_MCP_ON, false)
+        set(value) = sp.edit().putBoolean(KEY_MCP_ON, value).apply()
+
+    /**
+     * 被用户明确启用的 MCP 服务名（mcp.json 里的 name）。
+     *
+     * 为什么是「启用名单」而不是技能包那种「禁用名单」：技能是用户自己放进 skills/ 的，
+     * 新文件默认开没风险；mcp.json 在工作台里**模型随时能写**——用禁用名单的话，
+     * 模型往配置里加一个新服务就自动连上了，等于绕过了闸门。所以这里必须反过来：
+     * 新出现的服务一律默认关，只有用户在设置页拨了才连。
+     */
+    /**
+     * 拓展页卡片顺序（id 逗号分隔）。空串 = 按注册表默认序；管理页排序后落这里。
+     * 存全量 id 列表而不是「第 n 个换到第 m 个」——注册表加减卡不用迁移。
+     */
+    var cardOrder: List<String>
+        get() = (sp.getString(KEY_CARD_ORDER, "") ?: "")
+            .split(',')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        set(value) = sp.edit().putString(KEY_CARD_ORDER, value.joinToString(",")).apply()
+
+    /** 被用户关掉的卡片 id。关掉 = 拓展页不显示（不是灰卡），数据与缓存都保留。 */
+    var cardOff: Set<String>
+        get() = (sp.getString(KEY_CARD_OFF, "") ?: "")
+            .split(',')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .toSet()
+        set(value) = sp.edit().putString(KEY_CARD_OFF, value.joinToString(",")).apply()
+
+    var mcpAllowed: Set<String>
+        get() = (sp.getString(KEY_MCP_ALLOWED, "") ?: "")
+            .split(',')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .toSet()
+        set(value) = sp.edit().putString(KEY_MCP_ALLOWED, value.joinToString(",")).apply()
+
+    /**
+     * 不打扰模式（后台虚拟屏）。默认关——它需要 Shizuku + 建屏两道前置，
+     * 且后台任务只能跑只读档，不是人人都用得上的能力。
+     * 开关只管「愿不愿意用」；屏和 Shizuku 的实际状态在启用时自检，缺什么报什么。
+     */
+    var quietDisplayOn: Boolean
+        get() = sp.getBoolean(KEY_QUIET_DISPLAY_ON, false)
+        set(value) = sp.edit().putBoolean(KEY_QUIET_DISPLAY_ON, value).apply()
+
     companion object {
         private const val KEY_MODEL = "model"
+        private const val KEY_PROVIDERS = "providers"
         private const val KEY_THINK_LEVEL = "think_level"
         private const val KEY_EFFORT_REJECTED = "effort_rejected_for"
         private const val KEY_ACCOUNT = "last_account"
@@ -166,10 +241,16 @@ class AgentSettings(context: Context) {
         private const val KEY_A11Y_WANTED = "a11y_wanted"
         private const val KEY_GATEWAY_ON = "gateway_on"
         private const val KEY_MEMORY_ON = "memory_on"
+        private const val KEY_BRIEF_ON = "brief_on"
         private const val KEY_GATEWAY_LEVEL = "gateway_level"
         private const val KEY_FLOAT_ON = "float_on"
         private const val KEY_SHELL_ON = "shell_on"
         private const val KEY_PY_ON = "py_on"
+        private const val KEY_MCP_ON = "mcp_on"
+        private const val KEY_MCP_ALLOWED = "mcp_allowed"
+        private const val KEY_CARD_ORDER = "card_order"
+        private const val KEY_CARD_OFF = "card_off"
+        private const val KEY_QUIET_DISPLAY_ON = "quiet_display_on"
         private const val KEY_SKILLS_ON = "skills_on"
         private const val KEY_SKILLS_OFF = "skills_off"
         private const val KEY_VOICE_ON = "voice_on"

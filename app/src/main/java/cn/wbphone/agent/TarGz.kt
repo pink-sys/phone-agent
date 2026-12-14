@@ -130,10 +130,12 @@ object TarGz {
                         // 遇到已存在的目标会直接抛异常）
                         if (f.isDirectory) f.deleteRecursively() else f.delete()
                         try {
-                            // NDK/Alpine 的 so 大多是链接，java.io 没有建链接的 API，走 NIO
+                            // NDK/Alpine 的 so 大多是链接，java.io 没有建链接的 API，走 NIO。
+                            // 链接目标同样过 sanitize：绝对路径被压成包内相对、.. 直接拒绝——
+                            // 不然先建个指向包外的链接，后面的文件成员就顺着它写出去了
                             java.nio.file.Files.createSymbolicLink(
                                 f.toPath(),
-                                java.nio.file.Path.of(link),
+                                File(destDir, sanitize(link)).toPath(),
                             )
                             count++
                         } catch (e: Exception) {

@@ -8,6 +8,18 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 /**
+ * 上游明说「你这次的**输入**超了模型窗口」。
+ *
+ * 为什么要单独一个类型：这是唯一一种**改请求参数救不回来**的错误。
+ * `max_tokens` 管的是输出上限，调它没用；采样参数更无关；退避重发也是白费——
+ * 同样的历史发一百次都一样超。唯一出路是把历史砍小，而那只有上层（AgentLoop）做得到。
+ *
+ * 之前这类报错落进 4xx 兜底，直接抛给用户，任务当场中断；用户看到的是
+ * 「HTTP 400」，不知道该怎么办，重发一次还是同样一句话，照样失败。
+ */
+class ContextOverflow(val detail: String) : Exception("上下文超出模型窗口：$detail")
+
+/**
  * 推理客户端：POST /v2/chat/completions，读 SSE 流。
  *
  * 协议是 OpenAI 形态，但有两处必须自己处理：
@@ -19,10 +31,10 @@ import java.net.URL
  * 所以能在 JVM 上直接跑测试，不需要真机。
  */
 class CloudClient(
-    private val baseUrl: String,
+    @Volatile private var baseUrl: String,
     /** 当前模型。可在会话中途改：下一次请求就换过去，历史不用重发。 */
     @Volatile var model: String,
-    private val tokens: TokenSource,
+    @Volatile private var tokens: TokenSource,
     private val log: (String) -> Unit = {},
     /**
      * 这次请求要带的思考深度（"low"/"high"），null 表示不传。
@@ -38,7 +50,84 @@ class CloudClient(
      * 之后同一个模型就不再带这个参数——否则每一轮都要多一次注定失败的往返。
      */
     private val onEffortRejected: ((String) -> Unit)? = null,
+    /**
+     * 当前模型的上下文窗口（token）。0 = 不知道。
+     *
+     * 只给 AgentLoop 算压缩阈值用（[CompactionPolicy]）：同一个客户端换模型时
+     * 宿主会一并改这个数，接一个小窗口模型才不会「阈值永远到不了、每轮撞 400」。
+     */
+    @Volatile var contextTokens: Int = 0,
+    /**
+     * 这条通道的模型看不看得懂图。
+     *
+     * false 时**不要往请求里塞 image_url**：不是「效果差一点」，是必 400——
+     * 而上层有一层「图发不上去就剥掉重发」的降级，会把错误吞成空串，
+     * 用户只看到「模型说它没收到图」。真正该做的是不发图、把「我看不到图」说出来。
+     */
+    @Volatile var vision: Boolean = true,
+    /**
+     * 请求路径。WorkBuddy 是 `/v2/chat/completions`，OpenAI 兼容网关多是
+     * `/v1/chat/completions`。默认值保持旧行为，老调用一个字都不用改。
+     */
+    @Volatile private var path: String = Config.REQUEST_PATH,
+    /**
+     * 凭证放哪个头。null 或 [ProviderAuth.None] = 不带（本机 ollama 之类）。
+     *
+     * 差异只在这一个地方：发请求时按它决定请求头，其余（SSE、工具调用增量、
+     * 各类降级）完全共用——这也是为什么接自定义通道不用第二套客户端。
+     */
+    @Volatile private var auth: ProviderAuth? = ProviderAuth.Bearer,
+    /** 出错文案里怎么称呼对方。默认 WorkBuddy，自定义通道传自己的名字。 */
+    @Volatile private var providerLabel: String = "WorkBuddy",
+    /** 是不是内置通道。决定「未登录」和「没配 key」两种话怎么说。 */
+    @Volatile private var builtin: Boolean = true,
 ) {
+    /**
+     * 完整请求地址。baseUrl 的尾斜杠与 path 的首斜杠只留一个，免得拼出 `//v1`。
+     *
+     * 每次都现算：换通道是**原地改**这个对象（见 [configure]），不是换一个实例——
+     * 缓存成 val 的话，换完通道还在往老地址发。
+     */
+    private val endpoint: String
+        get() = baseUrl.trim().trimEnd('/') + "/" + path.trim().trimStart('/')
+
+    /** 一行说明「现在往哪发」，给日志和自检用。**不含 key**，只写凭证怎么带。 */
+    fun routeText(): String =
+        "$providerLabel · $model · $endpoint · " + (auth?.describe() ?: "不带凭证")
+
+    /**
+     * 原地切到另一条通道。
+     *
+     * 为什么不是「造一个新的客户端」：所有会话的 AgentLoop 都在构造时拿到了这个对象的引用，
+     * 换实例等于把已经开着的会话留在旧通道上——界面上显示「已切到天翼」，
+     * 下一句话却还发往 WorkBuddy（更糟：旧通道的令牌/密钥可能已经删了）。
+     * 原地改，所有会话立刻跟着走。
+     *
+     * 调用方（[AgentHost.setModel]）保证任务在跑时不动它：跑到一半换掉，
+     * 一轮请求会横跨两条通道，两边的账都对不上。
+     */
+    fun configure(target: ResolvedModel, tokenSource: TokenSource) {
+        baseUrl = target.baseUrl
+        path = target.path
+        auth = target.auth
+        tokens = tokenSource
+        providerLabel = target.providerLabel
+        builtin = target.builtin
+        model = target.modelId
+        contextTokens = target.contextTokens
+        vision = target.vision
+        // 换通道后「这个上游拒过思考参数」的粘滞标记要重置：那是上一条通道的结论
+        echoDropped = false
+        maxTokensDropped = false
+    }
+
+    /** 上游拒绝过思考回传（reasoning_content）就摘掉、进程内永远不再带——粘住。 */
+    @Volatile
+    private var echoDropped = false
+
+    /** 上游嫌 max_tokens 太大就回落 [Config.MAX_TOKENS_FALLBACK]，同样粘住。 */
+    @Volatile
+    private var maxTokensDropped = false
 
     data class ToolCall(val id: String, val name: String, val args: String)
 
@@ -126,7 +215,17 @@ class CloudClient(
         onRetry: ((String) -> Unit)? = null,
         onRestart: (() -> Unit)? = null,
         isCancelled: () -> Boolean = { false },
+        /**
+         * 本次调用的输出上限。null = 走 [Config.MAX_TOKENS]（正常轮次）；
+         * 压缩摘要这类「只写几百字」的调用传一个小值，别按对话上限发。
+         * 注意：上游若拒过采样参数（max_tokens 也在那一组里），这一项会随整组一起摘掉——
+         * 那类网关上摘要可能超长，调用方按内容长度回落规则摘要即可，绝不能因此卡死任务。
+         */
+        maxTokens: Int? = null,
     ): Turn {
+        // 本次真正想要的上限。粘住的降级值是「主轮嫌 16384 太大」才记下的，
+        // 摘要这类小上限调用要按自己的 requested 值算，不能被它污染。
+        val requestedMaxTokens = maxTokens ?: Config.MAX_TOKENS
         var attempt = 0
         // 采样参数不是所有上游都认。第一次被拒就摘掉重试一次——
         // 宁可少一个 temperature，也不能让整个功能因为一个可选参数直接报错。
@@ -147,11 +246,19 @@ class CloudClient(
             if (isCancelled()) throw java.io.InterruptedIOException("已停止")
             // 所有分支加起来最多走这么多次；只是防上游连环报错把循环拖死。
             if (attempt > MAX_ATTEMPTS) throw IllegalStateException("请求连续失败，已放弃重试")
-            val token = tokens.accessToken() ?: throw IllegalStateException("未登录，请先登录 WorkBuddy 账号")
+            val token = tokens.accessToken() ?: ""
+            // 内置通道没令牌 = 没登录；自定义通道没令牌 = 这条通道还没填 key。
+            // 两件事的处置完全不同（去登录 vs 去填 key），文案不能共用一句「未登录」。
+            if (token.isEmpty() && needsAuth()) {
+                throw IllegalStateException(
+                    if (builtin) "未登录，请先登录 WorkBuddy 账号"
+                    else "$providerLabel 还没配 API key，去设置里给这条通道填一个"
+                )
+            }
             // 计时起点放在 open 之前：open 里要写完整请求体，上传时间也算进 headerMs。
             val started = System.currentTimeMillis()
             val conn = try {
-                open(messages, tools, token, sampling, effortValue)
+                open(messages, tools, token, sampling, effortValue, requestedMaxTokens)
             } catch (e: java.io.IOException) {
                 // 建连/上传阶段就断了（隧道里没信号、Wi-Fi 刚切换）。这时一个字节都还没发出去，
                 // 重发完全无副作用，属于最该自动兜住的一类。
@@ -178,7 +285,11 @@ class CloudClient(
                         log("令牌过期，已刷新后重试")
                         continue
                     }
-                    throw IllegalStateException("账号令牌被拒绝（HTTP $code），请重新登录")
+                    throw IllegalStateException(
+                        if (builtin) "账号令牌被拒绝（HTTP $code），请重新登录"
+                        else "$providerLabel 拒绝了这个 key（HTTP $code）。" +
+                            "检查设置里的 API key 是不是填错、过期，或者这条通道要的是别的头名"
+                    )
                 }
                 // 限流和短暂故障：等一会儿再发，一分钱不花就能过去。
                 // 之前一律直接抛给用户，可 docs/troubleshooting.md 里写的却是「等几分钟」——
@@ -212,6 +323,30 @@ class CloudClient(
                         log("上游不接受思考深度（reasoning_effort=$dropped），已回落标准重发：${body.take(200)}")
                         runCatching { onEffortRejected?.invoke(body.take(300)) }
                         continue
+                    }
+                    if (!echoDropped && isEchoRejected(code, body)) {
+                        // 思考回传被拒：摘掉重发，并粘住（echoDropped）——DeepSeek 这类
+                        // 上游对输入带 reasoning_content 一律 400，不粘住的话每轮都白跑一次。
+                        echoDropped = true
+                        log("上游不接受思考回传（reasoning_content），已摘掉重发：${body.take(200)}")
+                        continue
+                    }
+                    if (isContextOverflow(code, body)) {
+                        // 输入超窗口：这里无论换参数、退避还是重发都救不回来，
+                        // 必须交给上层砍历史。抛专用类型，别落进下面的 4xx 兜底——
+                        // 那条路只会把「HTTP 400」原样甩给用户，任务当场结束。
+                        throw ContextOverflow(body.take(300))
+                    }
+                    if (!maxTokensDropped && isMaxTokensTooLarge(code, body)) {
+                        // max_tokens 数值超上游上限：回落重发，同样粘住。注意和
+                        // isSamplingRejected（不认识参数）区分——那边是整组摘，这边只降数值。
+                        // 摘要调用的上限本来就小于回落值，再降没有意义：往下走让
+                        // 采样参数判定接手（实在不行就整组摘），别在这里空转重试。
+                        if (requestedMaxTokens > Config.MAX_TOKENS_FALLBACK) {
+                            maxTokensDropped = true
+                            log("上游不接受 max_tokens=$requestedMaxTokens，回落 ${Config.MAX_TOKENS_FALLBACK} 重发：${body.take(200)}")
+                            continue
+                        }
                     }
                     if (sampling && isSamplingRejected(code, body)) {
                         sampling = false
@@ -305,16 +440,33 @@ class CloudClient(
     }
 
 
+    /** 这条通道要不要凭证。不要的话（本机 ollama）空 token 是正常状态，不该报「未登录」。 */
+    private fun needsAuth(): Boolean = auth != null && auth != ProviderAuth.None
+
     private fun open(
         messages: JSONArray,
         tools: JSONArray?,
         token: String,
         sampling: Boolean = true,
         effort: String? = null,
+        maxTokens: Int = Config.MAX_TOKENS,
     ): HttpURLConnection {
+        // 上游拒过思考回传就整组摘掉（粘住在 echoDropped，一次 400 都不该白跑第二遍）
+        val effMessages = if (echoDropped) {
+            val out = JSONArray()
+            for (i in 0 until messages.length()) {
+                val m = messages.optJSONObject(i)
+                out.put(
+                    if (m != null && m.has("reasoning_content"))
+                        JSONObject(m.toString()).apply { remove("reasoning_content") }
+                    else messages.get(i)
+                )
+            }
+            out
+        } else messages
         val body = JSONObject()
             .put("model", model)
-            .put("messages", messages)
+            .put("messages", effMessages)
             .put("stream", true)
         // 显式给采样参数。不传就走服务端默认，而默认值是为通用对话调的——
         // 温度偏高、输出偏长，放在「点屏幕」这种每步都有唯一正确答案的任务上就是纯噪声。
@@ -322,13 +474,15 @@ class CloudClient(
         if (sampling) {
             body.put("temperature", Config.TEMPERATURE)
                 .put("top_p", Config.TOP_P)
-                .put("max_tokens", Config.MAX_TOKENS)
+                // 粘住的是「主轮数值太大」，只把数值压到回落档；摘要传进来的小上限
+                // 原样保留（min 保证任何调用都不会超过回落档）。
+                .put("max_tokens", if (maxTokensDropped) minOf(maxTokens, Config.MAX_TOKENS_FALLBACK) else maxTokens)
         }
         // 思考深度：只在这两档加，标准档请求体和旧版逐字节一致。
         if (effort != null) body.put("reasoning_effort", effort)
         if (tools != null && tools.length() > 0) body.put("tools", tools)
 
-        val conn = (URL(baseUrl + Config.REQUEST_PATH).openConnection() as HttpURLConnection).apply {
+        val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             connectTimeout = 15_000
             readTimeout = 120_000
@@ -336,7 +490,13 @@ class CloudClient(
             instanceFollowRedirects = false
             setRequestProperty("Content-Type", "application/json")
             setRequestProperty("Accept", "text/event-stream")
-            setRequestProperty("Authorization", "Bearer $token")
+            // 凭证位置是各家唯一的硬差异：OpenAI 兼容走 Bearer，少数网关要自己的头名，
+            // 本机 ollama 干脆不要。值永远只来自 TokenSource，不在这里读任何配置。
+            when (val a = auth) {
+                null, ProviderAuth.None -> Unit
+                ProviderAuth.Bearer -> setRequestProperty("Authorization", "Bearer $token")
+                is ProviderAuth.Header -> setRequestProperty(a.name, token)
+            }
             // 必须关掉压缩：gzip 会让 SSE 的行缓冲变得不可控，流式就废了
             setRequestProperty("Accept-Encoding", "identity")
         }
@@ -356,6 +516,60 @@ class CloudClient(
         val b = body.lowercase()
         if (b.contains("11128")) return false
         return listOf("temperature", "top_p", "top-p", "max_tokens", "sampling").any { b.contains(it) }
+    }
+
+    /**
+     * 上游是不是因为**带上了** reasoning_content（思考回传）而拒了这次请求。
+     * DeepSeek 官方口径就是输入消息里不允许出现这个字段。4xx 且报错点了字段名即认定。
+     */
+    private fun isEchoRejected(code: Int, body: String): Boolean {
+        if (code !in 400..499) return false
+        return body.lowercase().contains("reasoning_content")
+    }
+
+    /**
+     * 上游是不是**只**因为 max_tokens 数值太大（不是不认这个参数）。典型报错：
+     * 「max_tokens is too large … supports at most 8192」。
+     * 光点参数名不够——「unknown parameter max_tokens」那类要交给
+     * [isSamplingRejected] 整组摘掉，所以这里必须同时看到「数值超界」的词。
+     *
+     * **刻意不再认 `context length`**：那句话在两类完全不同的报错里都出现，
+     * 「maximum context length is 8192 tokens, but you requested 16384」是输出上限，
+     * 「your messages resulted in 45000 tokens」是输入超窗口。前者降 max_tokens 有用，
+     * 后者降了也白搭——必须先由 [isContextOverflow] 分流掉。
+     */
+    private fun isMaxTokensTooLarge(code: Int, body: String): Boolean {
+        if (code != 400 && code != 422) return false
+        val b = body.lowercase()
+        if (!b.contains("max_tokens") && !b.contains("max output")) return false
+        return listOf("too large", "maximum", "at most", "less than", "exceed",
+            "out of range", "上限", "过大").any { b.contains(it) }
+    }
+
+    /**
+     * 上游是不是在说「这次发过去的输入太长，模型装不下」。
+     *
+     * 判定靠**输入侧**的措辞，不是靠 `max_tokens` 字样：
+     *  - 「your messages resulted in 45000 tokens」、「prompt is too long」、「input is too long」
+     *  - 「This model's maximum context length is 32768 tokens. However, you requested …」
+     *  - OpenAI 系：`context_length_exceeded`、「reduce the length of the messages」
+     *  - 中文上游：「上下文长度超出」「输入过长」
+     *
+     * 单独看「context length」不够，得排除「只提 max_tokens 数值上限」那一类，
+     * 否则会把输出上限问题误判成输入超长，白白丢掉一次降 max_tokens 就能救回来的机会。
+     */
+    private fun isContextOverflow(code: Int, body: String): Boolean {
+        if (code != 400 && code != 422) return false
+        val b = body.lowercase()
+        // 输入侧的铁证：这些措辞出现时，说的必然是「发过去的东西太长」
+        val inputSide = listOf(
+            "messages resulted", "your messages", "prompt is too long", "input is too long",
+            "context_length_exceeded", "reduce the length", "too many tokens",
+            "上下文长度", "输入过长", "输入太长",
+        ).any { b.contains(it) }
+        if (inputSide) return true
+        // 只提 context length、完全不提 max_tokens：也是输入侧（输出上限的报错必带 max_tokens）
+        return b.contains("context length") && !b.contains("max_tokens")
     }
 
     /**
@@ -420,31 +634,34 @@ class CloudClient(
                         continue // 心跳帧或非 JSON，忽略
                     }
                     obj.optJSONObject("usage")?.let { usage = it }
-                    obj.optString("model").takeIf { it.isNotEmpty() }?.let { servedModel = it }
+                    obj.optText("model").takeIf { it.isNotEmpty() }?.let { servedModel = it }
 
                     val choices = obj.optJSONArray("choices") ?: continue
                     val choice = choices.optJSONObject(0) ?: continue
                     // finish_reason 通常单独发在最后一帧，那一帧的 delta 是空的——
                     // 所以必须在取 delta 之前读，先取 delta 再 `?: continue` 会把它整个跳过。
-                    choice.optString("finish_reason").takeIf { it.isNotEmpty() && it != "null" }
+                    // 以前这里多写了一句 `it != "null"`：那是对「显式 null 被读成字符串」
+                    // 打的补丁，现在由 optText 统一挡掉，不用再逐处判断。
+                    choice.optText("finish_reason").takeIf { it.isNotEmpty() }
                         ?.let { finishReason = it }
                     val delta = choice.optJSONObject("delta") ?: continue
 
                     if (firstTokenMs == 0L) {
-                        val hasText = delta.optString("content").isNotEmpty()
+                        val hasText = delta.optText("content").isNotEmpty()
                         val hasCalls = (delta.optJSONArray("tool_calls")?.length() ?: 0) > 0
                         if (hasText || hasCalls) firstTokenMs = System.currentTimeMillis() - started
                     }
                     // 思考增量：OpenAI 兼容实现里字段名不统一，两种都认。
-                    val think = delta.optString("reasoning_content")
-                        .ifEmpty { delta.optString("reasoning") }
+                    // `content: null` 和「不带这个字段」是两种写法，两条路都必须读成空串。
+                    val think = delta.optText("reasoning_content")
+                        .ifEmpty { delta.optText("reasoning") }
                     if (think.isNotEmpty()) {
                         if (reasoningFirstMs == 0L) reasoningFirstMs = System.currentTimeMillis() - started
                         reasoning.append(think)
                         onReasoning?.invoke(think)
                     }
 
-                    delta.optString("content").takeIf { it.isNotEmpty() }?.let {
+                    delta.optText("content").takeIf { it.isNotEmpty() }?.let {
                         content.append(it)
                         onText?.invoke(it)
                     }
@@ -454,10 +671,10 @@ class CloudClient(
                         val part = parts.optJSONObject(i) ?: continue
                         val index = part.optInt("index", 0)
                         val slot = calls.getOrPut(index) { MutableCall() }
-                        part.optString("id").takeIf { it.isNotEmpty() }?.let { slot.id = it }
+                        part.optText("id").takeIf { it.isNotEmpty() }?.let { slot.id = it }
                         val fn = part.optJSONObject("function") ?: continue
-                        fn.optString("name").takeIf { it.isNotEmpty() }?.let { slot.name += it }
-                        fn.optString("arguments").takeIf { it.isNotEmpty() }?.let { slot.args += it }
+                        fn.optText("name").takeIf { it.isNotEmpty() }?.let { slot.name += it }
+                        fn.optText("arguments").takeIf { it.isNotEmpty() }?.let { slot.args += it }
                     }
                 }
 
@@ -576,6 +793,20 @@ class CloudClient(
         const val MAX_ATTEMPTS = 8
     }
 }
+
+/**
+ * 读一个「可能是字符串、也可能是显式 null」的 JSON 字段，一律给出非 null 的字符串。
+ *
+ * 为什么不直接用 optString：**Android 的 org.json 会把 `"content": null` 读成字符串
+ * "null"**（`JSONObject.NULL.toString()` 就是 "null"）。WorkBuddy 网关在思考阶段
+ * 是直接不带给这个字段，所以这条一直没暴露；换成硅基流动，思考阶段每个 chunk 都带
+ * `"content": null`，于是正文被拼成一串 null，一轮刷出三百多个气泡（1.7.84 真机）。
+ *
+ * 注意 JVM 版 org.json 的行为正相反（返回默认值），所以这个坑不能靠测试环境自动兜住，
+ * 只能在这里显式判 null。取流式增量、取 finish_reason 都走它。
+ */
+internal fun JSONObject.optText(key: String): String =
+    if (isNull(key)) "" else opt(key) as? String ?: ""
 
 /** 令牌来源。App 里是 Auth；测试里是假实现。 */
 interface TokenSource {
